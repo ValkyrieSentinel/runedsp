@@ -4,8 +4,10 @@
 //! preallocated event list and stereo buffer, and a channel strip in the
 //! mixer. Per block the graph collects each track's events (its clip, plus
 //! live MIDI if the track is selected), runs the instrument, applies the
-//! strip's volume, pan, mute and solo, and sums into the master, which has a
-//! strip of its own.
+//! track's insert effects, the strip's volume, pan, mute and solo, and sums
+//! into the master. Each track's post-fader send feeds one shared reverb,
+//! whose return (a strip of its own) joins the master too. The master runs
+//! its own insert effects, then its fader and a safety limiter.
 //!
 //! Tracks are added before the engine starts. On the audio thread the graph
 //! never allocates.
@@ -13,7 +15,8 @@
 use std::sync::Arc;
 
 use crate::event::{EventBuffer, MidiEvent};
-use crate::mixer::{Mixer, Ramp, Strip};
+use crate::fx::{FxChain, Reverb, ReverbControls};
+use crate::mixer::{Mixer, Ramp, Strip, db_to_gain};
 use crate::sequence::{Sequence, Sequencer, note_bits};
 
 /// Max events per track per block (live MIDI plus the clip). Anything past
@@ -92,6 +95,9 @@ struct Track {
     left: Vec<f32>,
     right: Vec<f32>,
     ramp: Ramp,
+    fx: FxChain,
+    /// The send level reached at the end of the last block.
+    send_gain: f32,
     /// Live notes this track is holding, so they can be released when the
     /// keyboard moves to another track.
     live_notes: [u128; 16],
@@ -100,9 +106,17 @@ struct Track {
 pub struct Graph {
     tracks: Vec<Track>,
     strips: Vec<Strip>,
-    master_volume_db: f32,
+    /// The master and reverb controls until `freeze` hands them to the mixer.
+    pending: Option<(Strip, Strip, ReverbControls)>,
     mixer: Option<Arc<Mixer>>,
     master_ramp: Ramp,
+    master_fx: FxChain,
+    reverb: Box<Reverb>,
+    reverb_ramp: Ramp,
+    send_l: Vec<f32>,
+    send_r: Vec<f32>,
+    wet_l: Vec<f32>,
+    wet_r: Vec<f32>,
     limiter: Limiter,
     /// The track live MIDI went to last block.
     live_track: usize,
@@ -112,15 +126,23 @@ pub struct Graph {
 
 impl Graph {
     pub fn new(max_frames: usize) -> Self {
+        let max_frames = max_frames.max(1);
         Self {
             tracks: Vec::new(),
             strips: Vec::new(),
-            master_volume_db: 0.0,
+            pending: Some((Strip::new(0.0, 0.0), Strip::new(0.0, 0.0), ReverbControls::default())),
             mixer: None,
             master_ramp: Ramp::default(),
+            master_fx: FxChain::new(max_frames),
+            reverb: Box::new(Reverb::new()),
+            reverb_ramp: Ramp::default(),
+            send_l: vec![0.0; max_frames],
+            send_r: vec![0.0; max_frames],
+            wet_l: vec![0.0; max_frames],
+            wet_r: vec![0.0; max_frames],
             limiter: Limiter::default(),
             live_track: 0,
-            max_frames: max_frames.max(1),
+            max_frames,
             longest_clip: 4.0,
         }
     }
@@ -149,6 +171,8 @@ impl Graph {
             left: vec![0.0; self.max_frames],
             right: vec![0.0; self.max_frames],
             ramp: Ramp::default(),
+            fx: FxChain::new(self.max_frames),
+            send_gain: 0.0,
             live_notes: [0; 16],
         });
         self.tracks.len() - 1
@@ -156,7 +180,40 @@ impl Graph {
 
     /// Sets the master fader's starting level.
     pub fn set_master_volume_db(&mut self, db: f32) {
-        self.master_volume_db = db;
+        self.master_strip().set_volume_db(db);
+    }
+
+    /// A track's strip: its controls before the engine starts, the mixer's
+    /// after (they are the same).
+    pub fn track_strip(&self, index: usize) -> Option<&Strip> {
+        match &self.mixer {
+            Some(m) => m.track(index),
+            None => self.strips.get(index),
+        }
+    }
+
+    pub fn master_strip(&self) -> &Strip {
+        match (&self.mixer, &self.pending) {
+            (Some(m), _) => m.master(),
+            (None, Some(p)) => &p.0,
+            (None, None) => unreachable!("frozen graphs have a mixer"),
+        }
+    }
+
+    pub fn reverb_return_strip(&self) -> &Strip {
+        match (&self.mixer, &self.pending) {
+            (Some(m), _) => m.reverb_return(),
+            (None, Some(p)) => &p.1,
+            (None, None) => unreachable!("frozen graphs have a mixer"),
+        }
+    }
+
+    pub fn reverb_controls(&self) -> &ReverbControls {
+        match (&self.mixer, &self.pending) {
+            (Some(m), _) => m.reverb(),
+            (None, Some(p)) => &p.2,
+            (None, None) => unreachable!("frozen graphs have a mixer"),
+        }
     }
 
     pub fn track_names(&self) -> impl Iterator<Item = &str> {
@@ -183,16 +240,19 @@ impl Graph {
             return m.clone();
         }
         let strips = std::mem::take(&mut self.strips);
-        let master = Strip::new(self.master_volume_db, 0.0);
-        let mixer = Arc::new(Mixer::new(strips, master));
+        let (master, reverb_return, reverb) = self.pending.take().expect("not frozen yet");
+        let mixer = Arc::new(Mixer::new(strips, master, reverb_return, reverb));
         // start at the faders' levels instead of fading in from silence
         let any_solo = mixer.any_solo();
         for (t, s) in self.tracks.iter_mut().zip(mixer.tracks()) {
             let (l, r) = s.target_gains(any_solo && !s.is_soloed());
             t.ramp = Ramp { l, r };
+            t.send_gain = send_gain(s, any_solo);
         }
         let (l, r) = mixer.master().target_gains(false);
         self.master_ramp = Ramp { l, r };
+        let (l, r) = mixer.reverb_return().target_gains(false);
+        self.reverb_ramp = Ramp { l, r };
         self.mixer = Some(mixer.clone());
         mixer
     }
@@ -271,6 +331,10 @@ impl Graph {
         let master_r = &mut master_r[..n];
         master_l.fill(0.0);
         master_r.fill(0.0);
+        let send_l = &mut self.send_l[..n];
+        let send_r = &mut self.send_r[..n];
+        send_l.fill(0.0);
+        send_r.fill(0.0);
         let mixer = self.mixer.as_deref();
         let any_solo = mixer.is_some_and(|m| m.any_solo());
         for (i, t) in self.tracks.iter_mut().enumerate() {
@@ -281,6 +345,9 @@ impl Graph {
             r.fill(0.0);
             t.node.process(info, t.events.as_slice(), l, r);
             let strip = mixer.and_then(|m| m.track(i));
+            if let Some(s) = strip {
+                t.fx.process(s.fx(), info.sample_rate, l, r);
+            }
             let target = match strip {
                 Some(s) => s.target_gains(any_solo && !s.is_soloed()),
                 None => (1.0, 1.0),
@@ -293,6 +360,31 @@ impl Graph {
                 master_l[j] += l[j];
                 master_r[j] += r[j];
             }
+            // post-fader send: follows the fader, mute and solo
+            let to = strip.map_or(0.0, |s| send_gain(s, any_solo));
+            if to != 0.0 || t.send_gain != 0.0 {
+                let step = (to - t.send_gain) / n.max(1) as f32;
+                let mut g = t.send_gain;
+                for j in 0..n {
+                    g += step;
+                    send_l[j] += l[j] * g;
+                    send_r[j] += r[j] * g;
+                }
+            }
+            t.send_gain = to;
+        }
+        if let Some(m) = mixer {
+            let wet_l = &mut self.wet_l[..n];
+            let wet_r = &mut self.wet_r[..n];
+            self.reverb.process(m.reverb(), info.sample_rate, send_l, send_r, wet_l, wet_r);
+            let ret = m.reverb_return();
+            let (pl, pr) = self.reverb_ramp.apply(ret.target_gains(false), wet_l, wet_r);
+            ret.note_peaks(pl, pr);
+            for j in 0..n {
+                master_l[j] += wet_l[j];
+                master_r[j] += wet_r[j];
+            }
+            self.master_fx.process(m.master().fx(), info.sample_rate, master_l, master_r);
         }
         let (target, master) = match mixer {
             Some(m) => (m.master().target_gains(false), Some(m.master())),
@@ -360,6 +452,16 @@ impl Limiter {
                 *b = 0.0;
             }
         }
+    }
+}
+
+/// A track's send gain right now: off when the track is muted or silenced
+/// by another track's solo, since the send is taken after the fader.
+fn send_gain(s: &Strip, any_solo: bool) -> f32 {
+    if s.is_muted() || (any_solo && !s.is_soloed()) {
+        0.0
+    } else {
+        db_to_gain(s.send_db())
     }
 }
 
@@ -529,6 +631,83 @@ mod tests {
         g.begin_block();
         g.process(&info(frames), &mut l, &mut r);
         (l, r)
+    }
+
+    /// One click on both sides in the fourth block (after the mixer's ramps
+    /// have reached the settings), then silence.
+    struct Click(u32);
+    impl Node for Click {
+        fn name(&self) -> &str {
+            "click"
+        }
+        fn process(&mut self, _: &BlockInfo, _: &[MidiEvent], l: &mut [f32], r: &mut [f32]) {
+            self.0 += 1;
+            if self.0 == 4 {
+                l[0] = 0.5;
+                r[0] = 0.5;
+            }
+        }
+    }
+
+    /// Energy of the master after the click, over `blocks` blocks of 64.
+    fn tail_energy(setup: impl Fn(&Mixer), blocks: usize) -> f32 {
+        let mut g = Graph::new(64);
+        g.add_track(TrackSetup::new("click", Box::new(Click(0)), Sequence::empty()));
+        g.add_track(TrackSetup::new("other", Box::new(Const(0.0)), Sequence::empty()));
+        let m = g.freeze();
+        setup(&m);
+        let mut energy = 0.0;
+        for b in 0..blocks {
+            let (l, r) = run(&mut g, 64);
+            if b > 3 {
+                energy += l.iter().chain(&r).map(|x| x * x).sum::<f32>();
+            }
+        }
+        energy
+    }
+
+    #[test]
+    fn sends_feed_the_reverb_after_the_fader() {
+        let blocks = 48_000 / 64;
+        assert_eq!(tail_energy(|_| {}, blocks), 0.0, "no send, no reverb");
+        let wet = tail_energy(|m| { m.track(0).unwrap().set_send_db(0.0); }, blocks);
+        assert!(wet > 1e-6, "{wet}");
+        let quieter = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(0).unwrap().set_volume_db(-20.0);
+        }, blocks);
+        assert!((quieter / wet - 0.01).abs() < 0.002, "follows the fader: {}", quieter / wet);
+        let muted = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(0).unwrap().set_mute(true);
+        }, blocks);
+        assert_eq!(muted, 0.0);
+        let soloed_away = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(1).unwrap().set_solo(true);
+        }, blocks);
+        assert_eq!(soloed_away, 0.0);
+        let returned_off = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.reverb_return().set_mute(true);
+        }, blocks);
+        assert_eq!(returned_off, 0.0);
+    }
+
+    #[test]
+    fn track_and_master_inserts_run() {
+        use crate::fx::FxKind;
+        let (mut g, m) = graph(&[0.5]);
+        let slot = &m.master().fx().slots()[0];
+        slot.set_kind(Some(FxKind::Eq));
+        slot.set_text("lowcut", "1000").unwrap();
+        // a constant is pure DC: the master's low cut removes it
+        let mut last = 1.0;
+        for _ in 0..200 {
+            last = run(&mut g, 64).0[63];
+        }
+        assert!(last.abs() < 1e-3, "{last}");
+        assert_eq!(m.track(0).unwrap().fx().first_free(), Some(0));
     }
 
     #[test]

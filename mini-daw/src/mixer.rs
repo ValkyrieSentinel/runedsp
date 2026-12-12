@@ -1,13 +1,16 @@
 //! The mixer's controls and meters, shared between the control thread and
 //! the audio thread.
 //!
-//! Every track has a channel strip (volume, pan, mute, solo, a peak meter),
-//! and so does the master bus. The control side writes the controls and
+//! Every track has a channel strip (volume, pan, mute, solo, a send to the
+//! reverb, insert effects, a peak meter), and so do the master bus and the
+//! reverb's return. The control side writes the controls and
 //! reads the meters through atomics; the audio thread reads the controls
 //! once per block and ramps its gains across the block, so a fader move or a
 //! mute never clicks. Nothing here locks or allocates after setup.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use crate::fx::{FxChainControls, ReverbControls};
 
 /// Faders go from silence up to this.
 pub const MAX_VOLUME_DB: f32 = 6.0;
@@ -53,6 +56,8 @@ pub struct Strip {
     solo: AtomicBool,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
+    send_db: AtomicU32,
+    fx: FxChainControls,
 }
 
 impl Strip {
@@ -64,6 +69,8 @@ impl Strip {
             solo: AtomicBool::new(false),
             peak_l: AtomicU32::new(0),
             peak_r: AtomicU32::new(0),
+            send_db: AtomicU32::new(MIN_VOLUME_DB.to_bits()),
+            fx: FxChainControls::default(),
         };
         s.set_volume_db(volume_db);
         s.set_pan(pan);
@@ -97,6 +104,26 @@ impl Strip {
 
     pub fn pan(&self) -> f32 {
         f32::from_bits(self.pan.load(Ordering::Relaxed))
+    }
+
+    /// Sets the post-fader send to the reverb, in dB like a fader.
+    /// `MIN_VOLUME_DB` and below is off. NaN is ignored.
+    pub fn set_send_db(&self, db: f32) -> f32 {
+        if db.is_nan() {
+            return self.send_db();
+        }
+        let db = db.clamp(MIN_VOLUME_DB, MAX_VOLUME_DB);
+        self.send_db.store(db.to_bits(), Ordering::Relaxed);
+        db
+    }
+
+    pub fn send_db(&self) -> f32 {
+        f32::from_bits(self.send_db.load(Ordering::Relaxed))
+    }
+
+    /// The strip's insert effects.
+    pub fn fx(&self) -> &FxChainControls {
+        &self.fx
     }
 
     pub fn set_mute(&self, on: bool) {
@@ -151,16 +178,30 @@ impl Strip {
 pub struct Mixer {
     tracks: Vec<Strip>,
     master: Strip,
+    reverb_return: Strip,
+    reverb: ReverbControls,
     selected: AtomicUsize,
 }
 
 impl Mixer {
-    pub fn new(tracks: Vec<Strip>, master: Strip) -> Self {
+    pub fn new(tracks: Vec<Strip>, master: Strip, reverb_return: Strip, reverb: ReverbControls) -> Self {
         Self {
             tracks,
             master,
+            reverb_return,
+            reverb,
             selected: AtomicUsize::new(0),
         }
+    }
+
+    /// The reverb's return channel: its level, pan, mute and meter.
+    pub fn reverb_return(&self) -> &Strip {
+        &self.reverb_return
+    }
+
+    /// The reverb's own settings.
+    pub fn reverb(&self) -> &ReverbControls {
+        &self.reverb
     }
 
     pub fn track(&self, index: usize) -> Option<&Strip> {

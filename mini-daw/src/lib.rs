@@ -1,7 +1,8 @@
 //! mini-daw: the stage 1 core of a small DAW.
 //!
 //! - `graph`: tracks (instrument, clip, channel strip) summed into the master
-//! - `mixer`: volume, pan, mute, solo and meters, shared lock-free
+//! - `mixer`: volume, pan, mute, solo, sends and meters, shared lock-free
+//! - `fx`: insert effects (EQ) on tracks and the master, and the shared reverb
 //! - `transport`: play/stop/locate and the musical clock
 //! - `sequence`: looped MIDI clips (demo or MIDI file) and their sequencer
 //! - `project`: a song as text: tracks, instruments, clips, mixer settings
@@ -20,6 +21,7 @@ pub mod builtin_synth;
 pub mod clap_host;
 pub mod engine;
 pub mod event;
+pub mod fx;
 pub mod graph;
 #[cfg(feature = "jack")]
 pub mod jack_backend;
