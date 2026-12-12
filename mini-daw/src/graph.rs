@@ -1,14 +1,24 @@
-//! The audio graph.
+//! The audio graph: tracks summed through the mixer into the master bus.
 //!
-//! Stage 1 keeps it as small as it can be and still be a graph: a list of
-//! source nodes (instruments), each rendering into its own preallocated
-//! stereo buffer, summed into the master bus. Tracks, a mixer and routing
-//! between nodes come later on top of the same `Node` trait.
+//! Each track has an instrument (a `Node`), its own looped MIDI clip, a
+//! preallocated event list and stereo buffer, and a channel strip in the
+//! mixer. Per block the graph collects each track's events (its clip, plus
+//! live MIDI if the track is selected), runs the instrument, applies the
+//! strip's volume, pan, mute and solo, and sums into the master, which has a
+//! strip of its own.
 //!
-//! Nodes are added before the engine starts. On the audio thread the graph
-//! only calls `process` and never allocates.
+//! Tracks are added before the engine starts. On the audio thread the graph
+//! never allocates.
 
-use crate::event::MidiEvent;
+use std::sync::Arc;
+
+use crate::event::{EventBuffer, MidiEvent};
+use crate::mixer::{Mixer, Ramp, Strip};
+use crate::sequence::{Sequence, Sequencer, note_bits};
+
+/// Max events per track per block (live MIDI plus the clip). Anything past
+/// it is dropped and counted rather than allocated for.
+pub const EVENT_CAPACITY: usize = 1024;
 
 /// What a node knows about the block it is rendering.
 #[derive(Debug, Clone, Copy)]
@@ -48,23 +58,68 @@ pub trait Node: Send {
     fn shutdown(&mut self) {}
 }
 
-struct Slot {
+/// Everything needed to add a track.
+pub struct TrackSetup {
+    pub name: String,
+    pub node: Box<dyn Node>,
+    pub clip: Sequence,
+    pub volume_db: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+impl TrackSetup {
+    /// A track at 0 dB, centred, not muted or soloed.
+    pub fn new(name: impl Into<String>, node: Box<dyn Node>, clip: Sequence) -> Self {
+        Self {
+            name: name.into(),
+            node,
+            clip,
+            volume_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+        }
+    }
+}
+
+struct Track {
+    name: String,
     node: Box<dyn Node>,
+    sequencer: Sequencer,
+    events: EventBuffer,
     left: Vec<f32>,
     right: Vec<f32>,
-    gain: f32,
+    ramp: Ramp,
+    /// Live notes this track is holding, so they can be released when the
+    /// keyboard moves to another track.
+    live_notes: [u128; 16],
 }
 
 pub struct Graph {
-    slots: Vec<Slot>,
+    tracks: Vec<Track>,
+    strips: Vec<Strip>,
+    master_volume_db: f32,
+    mixer: Option<Arc<Mixer>>,
+    master_ramp: Ramp,
+    /// The track live MIDI went to last block.
+    live_track: usize,
     max_frames: usize,
+    longest_clip: f64,
 }
 
 impl Graph {
     pub fn new(max_frames: usize) -> Self {
         Self {
-            slots: Vec::new(),
+            tracks: Vec::new(),
+            strips: Vec::new(),
+            master_volume_db: 0.0,
+            mixer: None,
+            master_ramp: Ramp::default(),
+            live_track: 0,
             max_frames: max_frames.max(1),
+            longest_clip: 4.0,
         }
     }
 
@@ -72,59 +127,197 @@ impl Graph {
         self.max_frames
     }
 
-    /// Adds a source node. Not for the audio thread.
-    pub fn add_node(&mut self, node: Box<dyn Node>, gain: f32) {
-        self.slots.push(Slot {
-            node,
+    /// Adds a track and returns its index. Not for the audio thread, and only
+    /// before the engine is built.
+    pub fn add_track(&mut self, t: TrackSetup) -> usize {
+        assert!(self.mixer.is_none(), "tracks are added before the engine starts");
+        let strip = Strip::new(t.volume_db, t.pan);
+        strip.set_mute(t.mute);
+        strip.set_solo(t.solo);
+        self.strips.push(strip);
+        let len = t.clip.length_beats();
+        if self.tracks.is_empty() || len > self.longest_clip {
+            self.longest_clip = len;
+        }
+        self.tracks.push(Track {
+            name: t.name,
+            node: t.node,
+            sequencer: Sequencer::new(t.clip),
+            events: EventBuffer::with_capacity(EVENT_CAPACITY),
             left: vec![0.0; self.max_frames],
             right: vec![0.0; self.max_frames],
-            gain,
+            ramp: Ramp::default(),
+            live_notes: [0; 16],
         });
+        self.tracks.len() - 1
     }
 
-    pub fn node_names(&self) -> impl Iterator<Item = &str> {
-        self.slots.iter().map(|s| s.node.name())
+    /// Sets the master fader's starting level.
+    pub fn set_master_volume_db(&mut self, db: f32) {
+        self.master_volume_db = db;
+    }
+
+    pub fn track_names(&self) -> impl Iterator<Item = &str> {
+        self.tracks.iter().map(|t| t.name.as_str())
     }
 
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.tracks.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.tracks.is_empty()
     }
 
-    /// Renders one block (at most `max_frames`) into the master outputs.
-    pub fn process(
-        &mut self,
-        info: &BlockInfo,
-        events: &[MidiEvent],
-        master_l: &mut [f32],
-        master_r: &mut [f32],
-    ) {
+    /// The longest clip, in beats.
+    pub fn longest_clip_beats(&self) -> f64 {
+        self.longest_clip
+    }
+
+    /// Fixes the track list and hands out the shared mixer controls. Called
+    /// by the engine when it is built; later calls return the same mixer.
+    pub fn freeze(&mut self) -> Arc<Mixer> {
+        if let Some(m) = &self.mixer {
+            return m.clone();
+        }
+        let strips = std::mem::take(&mut self.strips);
+        let master = Strip::new(self.master_volume_db, 0.0);
+        let mixer = Arc::new(Mixer::new(strips, master));
+        // start at the faders' levels instead of fading in from silence
+        let any_solo = mixer.any_solo();
+        for (t, s) in self.tracks.iter_mut().zip(mixer.tracks()) {
+            let (l, r) = s.target_gains(any_solo && !s.is_soloed());
+            t.ramp = Ramp { l, r };
+        }
+        let (l, r) = mixer.master().target_gains(false);
+        self.master_ramp = Ramp { l, r };
+        self.mixer = Some(mixer.clone());
+        mixer
+    }
+
+    /// Starts a block: empties every track's event list.
+    pub(crate) fn begin_block(&mut self) {
+        for t in &mut self.tracks {
+            t.events.clear();
+        }
+    }
+
+    /// Note offs for every note the clips and the keyboard left on.
+    pub(crate) fn release_all(&mut self) {
+        for t in &mut self.tracks {
+            t.sequencer.release_all(0, &mut t.events);
+            release_bits(&mut t.live_notes, &mut t.events);
+        }
+    }
+
+    /// Note offs for the clips only (stop and rewind leave the keyboard alone).
+    pub(crate) fn release_clips(&mut self) {
+        for t in &mut self.tracks {
+            t.sequencer.release_all(0, &mut t.events);
+        }
+    }
+
+    /// Sends live MIDI to the selected track, with offsets already relative
+    /// to this block. When the selection moved, the notes still held on the
+    /// old track are released first.
+    pub(crate) fn route_live(&mut self, live: &[MidiEvent], base: u32, frames: usize) {
+        let selected = self.mixer.as_ref().map_or(0, |m| m.selected());
+        if selected != self.live_track {
+            if let Some(old) = self.tracks.get_mut(self.live_track) {
+                release_bits(&mut old.live_notes, &mut old.events);
+            }
+            self.live_track = selected;
+        }
+        let Some(t) = self.tracks.get_mut(selected) else {
+            return;
+        };
+        let last = frames.saturating_sub(1) as u32;
+        for ev in live {
+            let ev = MidiEvent::new(ev.offset.saturating_sub(base).min(last), ev.data);
+            if t.events.push(ev) {
+                note_bits(&mut t.live_notes, &ev);
+            }
+        }
+    }
+
+    /// Adds each clip's events for the beat range `[b0, b1)`.
+    pub(crate) fn render_clips(&mut self, b0: f64, b1: f64, samples_per_beat: f64, frames: usize) {
+        for t in &mut self.tracks {
+            t.sequencer.render(b0, b1, samples_per_beat, frames, &mut t.events);
+        }
+    }
+
+    /// Events dropped so far because a track's list was full.
+    pub fn dropped_events(&self) -> u64 {
+        self.tracks.iter().map(|t| t.events.dropped()).sum()
+    }
+
+    /// True if any clip still holds a note on.
+    pub fn has_active_clip_notes(&self) -> bool {
+        self.tracks.iter().any(|t| t.sequencer.has_active_notes())
+    }
+
+    /// Runs every track and mixes into the master outputs. Renders at most
+    /// `max_frames`.
+    pub(crate) fn process(&mut self, info: &BlockInfo, master_l: &mut [f32], master_r: &mut [f32]) {
         let n = info
             .frames
             .min(self.max_frames)
             .min(master_l.len())
             .min(master_r.len());
-        master_l[..n].fill(0.0);
-        master_r[..n].fill(0.0);
-        for slot in &mut self.slots {
-            let l = &mut slot.left[..n];
-            let r = &mut slot.right[..n];
+        let master_l = &mut master_l[..n];
+        let master_r = &mut master_r[..n];
+        master_l.fill(0.0);
+        master_r.fill(0.0);
+        let mixer = self.mixer.as_deref();
+        let any_solo = mixer.is_some_and(|m| m.any_solo());
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            t.events.sort_by_offset();
+            let l = &mut t.left[..n];
+            let r = &mut t.right[..n];
             l.fill(0.0);
             r.fill(0.0);
-            slot.node.process(info, events, l, r);
-            for i in 0..n {
-                master_l[i] += l[i] * slot.gain;
-                master_r[i] += r[i] * slot.gain;
+            t.node.process(info, t.events.as_slice(), l, r);
+            let strip = mixer.and_then(|m| m.track(i));
+            let target = match strip {
+                Some(s) => s.target_gains(any_solo && !s.is_soloed()),
+                None => (1.0, 1.0),
+            };
+            let (pl, pr) = t.ramp.apply(target, l, r);
+            if let Some(s) = strip {
+                s.note_peaks(pl, pr);
             }
+            for j in 0..n {
+                master_l[j] += l[j];
+                master_r[j] += r[j];
+            }
+        }
+        let (target, master) = match mixer {
+            Some(m) => (m.master().target_gains(false), Some(m.master())),
+            None => ((1.0, 1.0), None),
+        };
+        let (pl, pr) = self.master_ramp.apply(target, master_l, master_r);
+        if let Some(m) = master {
+            m.note_peaks(pl, pr);
         }
     }
 
-    pub fn shutdown(&mut self) {
-        for slot in &mut self.slots {
-            slot.node.shutdown();
+    pub(crate) fn shutdown(&mut self) {
+        for t in &mut self.tracks {
+            t.node.shutdown();
+        }
+    }
+}
+
+fn release_bits(bits: &mut [u128; 16], out: &mut EventBuffer) {
+    for ch in 0..16u8 {
+        let mut mask = bits[ch as usize];
+        while mask != 0 {
+            let key = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
+            if out.push(MidiEvent::note_off(0, ch, key)) {
+                bits[ch as usize] &= !(1u128 << key);
+            }
         }
     }
 }
@@ -268,16 +461,80 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nodes_are_summed_with_gain() {
+    fn graph(consts: &[f32]) -> (Graph, Arc<Mixer>) {
         let mut g = Graph::new(64);
-        g.add_node(Box::new(Const(0.5)), 1.0);
-        g.add_node(Box::new(Const(0.25)), 2.0);
+        for (i, c) in consts.iter().enumerate() {
+            g.add_track(TrackSetup::new(format!("t{i}"), Box::new(Const(*c)), Sequence::empty()));
+        }
+        let m = g.freeze();
+        (g, m)
+    }
+
+    fn run(g: &mut Graph, frames: usize) -> (Vec<f32>, Vec<f32>) {
         let (mut l, mut r) = (vec![9.0; 64], vec![9.0; 64]);
-        g.process(&info(32), &[], &mut l, &mut r);
-        assert!(l[..32].iter().all(|&x| x == 1.0));
-        assert!(r[..32].iter().all(|&x| x == -1.0));
+        g.begin_block();
+        g.process(&info(frames), &mut l, &mut r);
+        (l, r)
+    }
+
+    #[test]
+    fn tracks_are_summed_into_the_master() {
+        let (mut g, m) = graph(&[0.5, 0.25]);
+        let (l, r) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.75));
+        assert!(r[..32].iter().all(|&x| x == -0.75));
         assert_eq!(l[32], 9.0); // untouched past the block
+        assert_eq!(m.track(0).unwrap().take_peaks(), (0.5, 0.5));
+        assert_eq!(m.master().take_peaks(), (0.75, 0.75));
+    }
+
+    #[test]
+    fn mute_solo_volume_and_pan() {
+        let (mut g, m) = graph(&[0.5, 0.25]);
+        m.track(0).unwrap().set_mute(true);
+        run(&mut g, 32); // ramp down
+        let (l, _) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.25));
+
+        m.track(0).unwrap().set_mute(false);
+        m.track(0).unwrap().set_solo(true);
+        run(&mut g, 32);
+        let (l, _) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.5), "only the soloed track");
+
+        m.track(0).unwrap().set_solo(false);
+        m.track(1).unwrap().set_volume_db(crate::mixer::MIN_VOLUME_DB);
+        m.track(0).unwrap().set_pan(1.0);
+        m.master().set_volume_db(-6.0);
+        run(&mut g, 32);
+        let (l, r) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x.abs() < 1e-6), "panned hard right");
+        let want = -0.5 * crate::mixer::db_to_gain(-6.0);
+        assert!(r[..32].iter().all(|&x| (x - want).abs() < 1e-6));
+    }
+
+    #[test]
+    fn live_midi_follows_the_selection_and_releases_held_notes() {
+        let mut g = Graph::new(64);
+        for name in ["a", "b"] {
+            g.add_track(TrackSetup::new(name, Box::new(TestTone::new(48_000.0)), Sequence::empty()));
+        }
+        let m = g.freeze();
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(5, 0, 60, 100)], 0, 64);
+        assert_eq!(g.tracks[0].events.len(), 1);
+        assert!(g.tracks[1].events.is_empty());
+
+        m.select(1);
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(0, 0, 64, 100)], 0, 64);
+        assert_eq!(g.tracks[0].events.as_slice(), &[MidiEvent::note_off(0, 0, 60)]);
+        assert_eq!(g.tracks[1].events.len(), 1);
+
+        m.select(7); // no such track: the keyboard plays nothing
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(0, 0, 65, 100)], 0, 64);
+        assert_eq!(g.tracks[1].events.as_slice(), &[MidiEvent::note_off(0, 0, 64)]);
     }
 
     #[test]

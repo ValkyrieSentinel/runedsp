@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use mini_daw::clap_host::{ClapInstance, ClapLibrary};
 use mini_daw::engine::{Command, Engine};
-use mini_daw::graph::Graph;
+use mini_daw::graph::{Graph, TrackSetup};
 use mini_daw::offline;
 use mini_daw::sequence::Sequence;
 use mini_daw::transport::Transport;
@@ -52,8 +52,8 @@ fn hosts_runedsp_and_plays_the_demo() {
     let proc = inst.activate(SR, BLOCK as u32).expect("activate");
 
     let mut graph = Graph::new(BLOCK);
-    graph.add_node(Box::new(proc), 1.0);
-    let (mut engine, mut handle) = Engine::new(graph, Transport::new(SR, 120.0), Sequence::demo());
+    graph.add_track(TrackSetup::new("runedsp", Box::new(proc), Sequence::demo()));
+    let (mut engine, mut handle) = Engine::new(graph, Transport::new(SR, 120.0));
 
     // stopped: silence
     let (l, _) = offline::render(&mut engine, 4800, BLOCK);
@@ -79,4 +79,40 @@ fn hosts_runedsp_and_plays_the_demo() {
     if let Ok(out) = std::env::var("MINI_DAW_TEST_WAV") {
         offline::write_wav(out.as_ref(), SR as u32, &l, &r).unwrap();
     }
+}
+
+/// Two tracks hosting the same plugin file through a project: the library
+/// is loaded once and each track gets its own instance.
+#[test]
+fn two_plugin_tracks_from_one_file() {
+    use mini_daw::project::{self, ClipSpec, InstrumentSpec, ProjectSpec, TrackSpec};
+
+    let Some(path) = plugin_path() else {
+        eprintln!("RUNEDSP_CLAP not set, skipping");
+        return;
+    };
+    let plugin = InstrumentSpec::Plugin { path, id: None };
+    let spec = ProjectSpec {
+        tracks: vec![
+            TrackSpec::new("bass", plugin.clone(), ClipSpec::Demo("bass".into())),
+            TrackSpec::new("arp", plugin, ClipSpec::Demo("arp".into())),
+        ],
+        ..ProjectSpec::default()
+    };
+    const SR: f64 = 48_000.0;
+    let (graph, session) = project::build(&spec, SR, 256).expect("build");
+    assert!(session.tracks.iter().all(|t| t.clap.is_some()));
+    let (mut engine, mut handle) = Engine::new(graph, Transport::new(SR, session.tempo));
+    handle.send(Command::Play).unwrap();
+    let (l, r) = offline::render(&mut engine, (SR * 2.0) as usize, 256);
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+    for (i, t) in session.tracks.iter().enumerate() {
+        let (pl, _) = handle.mixer().track(i).unwrap().take_peaks();
+        assert!(pl > 1e-3, "track {} is silent", t.spec.name);
+    }
+    handle.send(Command::Shutdown).unwrap();
+    engine.process(&[], &mut [0.0], &mut [0.0]);
+    assert!(handle.status().is_stopped());
+    drop(engine);
+    drop(session);
 }

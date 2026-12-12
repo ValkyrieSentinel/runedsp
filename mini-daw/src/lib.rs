@@ -1,8 +1,10 @@
 //! mini-daw: the stage 1 core of a small DAW.
 //!
-//! - `graph`: audio graph (source nodes summed into a master bus)
+//! - `graph`: tracks (instrument, clip, channel strip) summed into the master
+//! - `mixer`: volume, pan, mute, solo and meters, shared lock-free
 //! - `transport`: play/stop/locate and the musical clock
-//! - `sequence`: a looped MIDI clip and the sequencer that plays it
+//! - `sequence`: looped MIDI clips (demo or MIDI file) and their sequencer
+//! - `project`: a song as text: tracks, instruments, clips, mixer settings
 //! - `builtin_synth` / `synth_params`: RuneDSP linked in as a native
 //!   instrument, with its parameters, MIDI CC mapping and presets
 //! - `clap_host`: loads a CLAP plugin (such as runedsp) and runs it as a node
@@ -21,7 +23,9 @@ pub mod event;
 pub mod graph;
 #[cfg(feature = "jack")]
 pub mod jack_backend;
+pub mod mixer;
 pub mod offline;
+pub mod project;
 pub mod sequence;
 pub mod synth_params;
 pub mod transport;
