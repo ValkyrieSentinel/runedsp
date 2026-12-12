@@ -83,9 +83,11 @@ For export: `--loops N` (passes of the longest clip, default 1), `--bars N`,
 ### The window
 
 `--gui` opens a small window in place of the typed commands: the transport
-(play, stop, rewind, record, tempo, the grid for recorded notes), every track
-with its clip, mute, solo, volume, pan and level meter, the reverb return and
-the master. The command line at the bottom takes every command below, and F2
+(play, stop, rewind, record, tempo, the grid for recorded notes) and the
+master on top, then the arrange view. Each track has a head on the left with
+its mute, solo, volume, pan and level meter, and a lane on the right where its
+clip loops along the song with its notes drawn in, under a bar ruler; the
+take being recorded shows in red. The reverb return comes last. The command line at the bottom takes every command below, and F2
 shows what they answered.
 
 ```bash
@@ -103,10 +105,13 @@ already. The default build leaves the window out.
 | key | what |
 | --- | --- |
 | Space | play / stop |
-| Home | rewind |
+| Home | rewind (and scroll back to the start) |
 | R | record on the selected track; R again keeps the take (on the grid), Esc drops it |
-| Up / Down | select a track (the keyboard plays it); a click on a row does too |
+| Up / Down | select a track (the keyboard plays it); a click on its head or lane does too |
 | M / S | mute / solo the selected track |
+| + / - | zoom the song in / out (Ctrl+wheel zooms around the pointer, Shift+wheel scrolls) |
+| F | follow the playhead or not |
+| click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
 | Ctrl+S | save the project (to the file it was opened from) |
 | F2 | show or hide the log |
@@ -120,6 +125,7 @@ While it runs on JACK, type a command and press Enter:
 | --- | --- |
 | `p` / `s` / `r` | play, stop, rewind |
 | `t 140` | tempo |
+| `goto 5` | move to bar 5 (`5.5` is the middle of bar 5) |
 | `i` | status |
 | `tracks` | the mixer: every track's volume, pan, mute, solo and clip |
 | `sel 2` | select a track (number or name): the keyboard and synth commands go there |
@@ -285,6 +291,6 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
-restart, MIDI output, and in the window an arrange view, the effects and a
-piano roll. A real-time safety layer (guarding the
+restart, MIDI output, and in the window moving and editing clips, the effects
+and a piano roll. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

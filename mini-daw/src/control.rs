@@ -210,6 +210,13 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
         "p" | "play" => Outcome::Send(Command::Play),
         "s" | "stop" => Outcome::Send(Command::Stop),
         "r" | "rewind" => Outcome::Send(Command::Rewind),
+        "g" | "goto" => match args.first().and_then(|w| w.parse::<f64>().ok()).filter(|b| *b >= 1.0) {
+            Some(bar) => Outcome::Send(Command::Locate((bar - 1.0) * 4.0)),
+            None => {
+                say!(con, "usage: goto 5  (a bar, from 1; 5.5 is the middle of bar 5)");
+                Outcome::Done
+            }
+        },
         "t" | "tempo" => match args.first().and_then(|w| w.parse::<f64>().ok()) {
             Some(bpm) => Outcome::Send(Command::SetTempo(bpm)),
             None => {
@@ -375,6 +382,11 @@ impl Studio {
     /// The track a take is being recorded on, if one is.
     pub fn recording(&self) -> Option<usize> {
         self.take.as_ref().map(|t| t.track)
+    }
+
+    /// Where the take being recorded started, in beats.
+    pub fn recording_start(&self) -> Option<f64> {
+        self.take.as_ref().map(|t| t.start)
     }
 }
 
@@ -834,6 +846,7 @@ mod tests {
 
         assert!(matches!(run("t 128"), Outcome::Send(Command::SetTempo(t)) if t == 128.0));
         assert!(matches!(run("p"), Outcome::Send(Command::Play)));
+        assert!(matches!(run("goto 3"), Outcome::Send(Command::Locate(b)) if b == 8.0));
         assert!(matches!(run("q"), Outcome::Quit));
         con.drain();
 
