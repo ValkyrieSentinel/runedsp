@@ -1,0 +1,279 @@
+//! The mixer's controls and meters, shared between the control thread and
+//! the audio thread.
+//!
+//! Every track has a channel strip (volume, pan, mute, solo, a peak meter),
+//! and so does the master bus. The control side writes the controls and
+//! reads the meters through atomics; the audio thread reads the controls
+//! once per block and ramps its gains across the block, so a fader move or a
+//! mute never clicks. Nothing here locks or allocates after setup.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+/// Faders go from silence up to this.
+pub const MAX_VOLUME_DB: f32 = 6.0;
+/// At or below this a fader is fully off.
+pub const MIN_VOLUME_DB: f32 = -90.0;
+
+/// A level in dB to a linear gain. `MIN_VOLUME_DB` and below is silence.
+pub fn db_to_gain(db: f32) -> f32 {
+    if db <= MIN_VOLUME_DB {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
+}
+
+/// A linear level to dB, for meters. Silence reads as `-inf`.
+pub fn gain_to_db(gain: f32) -> f32 {
+    if gain <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * gain.log10()
+    }
+}
+
+/// Left and right gains for a pan position (-1 left .. 0 centre .. 1 right).
+///
+/// The instruments are stereo, so pan works as a balance: the centre leaves
+/// both sides at full level, and moving right turns the left side down along
+/// a quarter cosine (and the other way round).
+pub fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let left = (p.max(0.0) * quarter).cos();
+    let right = ((-p).max(0.0) * quarter).cos();
+    (left, right)
+}
+
+/// One channel strip.
+pub struct Strip {
+    volume_db: AtomicU32,
+    pan: AtomicU32,
+    mute: AtomicBool,
+    solo: AtomicBool,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+}
+
+impl Strip {
+    pub fn new(volume_db: f32, pan: f32) -> Self {
+        let s = Self {
+            volume_db: AtomicU32::new(0f32.to_bits()),
+            pan: AtomicU32::new(0f32.to_bits()),
+            mute: AtomicBool::new(false),
+            solo: AtomicBool::new(false),
+            peak_l: AtomicU32::new(0),
+            peak_r: AtomicU32::new(0),
+        };
+        s.set_volume_db(volume_db);
+        s.set_pan(pan);
+        s
+    }
+
+    /// Sets the fader, clamped to `MIN_VOLUME_DB ..= MAX_VOLUME_DB`. NaN is
+    /// ignored. Returns the value that was set.
+    pub fn set_volume_db(&self, db: f32) -> f32 {
+        if db.is_nan() {
+            return self.volume_db();
+        }
+        let db = db.clamp(MIN_VOLUME_DB, MAX_VOLUME_DB);
+        self.volume_db.store(db.to_bits(), Ordering::Relaxed);
+        db
+    }
+
+    pub fn volume_db(&self) -> f32 {
+        f32::from_bits(self.volume_db.load(Ordering::Relaxed))
+    }
+
+    /// Sets the pan, clamped to -1 ..= 1. NaN is ignored.
+    pub fn set_pan(&self, pan: f32) -> f32 {
+        if pan.is_nan() {
+            return self.pan();
+        }
+        let pan = pan.clamp(-1.0, 1.0);
+        self.pan.store(pan.to_bits(), Ordering::Relaxed);
+        pan
+    }
+
+    pub fn pan(&self) -> f32 {
+        f32::from_bits(self.pan.load(Ordering::Relaxed))
+    }
+
+    pub fn set_mute(&self, on: bool) {
+        self.mute.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.mute.load(Ordering::Relaxed)
+    }
+
+    pub fn set_solo(&self, on: bool) {
+        self.solo.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_soloed(&self) -> bool {
+        self.solo.load(Ordering::Relaxed)
+    }
+
+    /// The highest left and right sample levels since the last call, and
+    /// resets them. For the control side.
+    pub fn take_peaks(&self) -> (f32, f32) {
+        (
+            f32::from_bits(self.peak_l.swap(0, Ordering::Relaxed)),
+            f32::from_bits(self.peak_r.swap(0, Ordering::Relaxed)),
+        )
+    }
+
+    /// Records levels from the audio thread. Peaks are non-negative floats,
+    /// whose bit patterns sort like the numbers, so an integer max works.
+    pub(crate) fn note_peaks(&self, l: f32, r: f32) {
+        if l.is_finite() {
+            self.peak_l.fetch_max(l.abs().to_bits(), Ordering::Relaxed);
+        }
+        if r.is_finite() {
+            self.peak_r.fetch_max(r.abs().to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// The gains this strip asks for right now, before smoothing.
+    pub(crate) fn target_gains(&self, silenced: bool) -> (f32, f32) {
+        if silenced || self.is_muted() {
+            return (0.0, 0.0);
+        }
+        let g = db_to_gain(self.volume_db());
+        let (l, r) = pan_gains(self.pan());
+        (g * l, g * r)
+    }
+}
+
+/// All the strips of one engine. The number of tracks is fixed when the
+/// engine is built.
+pub struct Mixer {
+    tracks: Vec<Strip>,
+    master: Strip,
+    selected: AtomicUsize,
+}
+
+impl Mixer {
+    pub fn new(tracks: Vec<Strip>, master: Strip) -> Self {
+        Self {
+            tracks,
+            master,
+            selected: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn track(&self, index: usize) -> Option<&Strip> {
+        self.tracks.get(index)
+    }
+
+    pub fn tracks(&self) -> &[Strip] {
+        &self.tracks
+    }
+
+    pub fn master(&self) -> &Strip {
+        &self.master
+    }
+
+    /// The track that the live MIDI input plays. Out of range means none.
+    pub fn selected(&self) -> usize {
+        self.selected.load(Ordering::Relaxed)
+    }
+
+    pub fn select(&self, index: usize) {
+        self.selected.store(index, Ordering::Relaxed);
+    }
+
+    /// True if any track is soloed: then only soloed tracks are heard.
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(Strip::is_soloed)
+    }
+}
+
+/// Gain that moves smoothly from block to block.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Ramp {
+    pub l: f32,
+    pub r: f32,
+}
+
+impl Ramp {
+    /// Multiplies `l`/`r` by gains moving linearly from the current ones to
+    /// `target` across the block, and returns the block's output peaks.
+    pub fn apply(&mut self, target: (f32, f32), l: &mut [f32], r: &mut [f32]) -> (f32, f32) {
+        let n = l.len().min(r.len());
+        let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let step_l = (target.0 - self.l) / n as f32;
+        let step_r = (target.1 - self.r) / n as f32;
+        let (mut gl, mut gr) = (self.l, self.r);
+        for i in 0..n {
+            gl += step_l;
+            gr += step_r;
+            l[i] *= gl;
+            r[i] *= gr;
+            peak_l = peak_l.max(l[i].abs());
+            peak_r = peak_r.max(r[i].abs());
+        }
+        self.l = target.0;
+        self.r = target.1;
+        (peak_l, peak_r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_and_pan_laws() {
+        assert_eq!(db_to_gain(0.0), 1.0);
+        assert!((db_to_gain(-6.0) - 0.501).abs() < 1e-3);
+        assert_eq!(db_to_gain(MIN_VOLUME_DB), 0.0);
+        assert_eq!(gain_to_db(0.0), f32::NEG_INFINITY);
+        assert!((gain_to_db(0.5) + 6.02).abs() < 0.01);
+
+        assert_eq!(pan_gains(0.0), (1.0, 1.0));
+        let (l, r) = pan_gains(1.0);
+        assert!(l.abs() < 1e-6 && r == 1.0);
+        let (l, r) = pan_gains(-0.5);
+        assert!(l == 1.0 && (r - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn strip_clamps_and_ignores_nan() {
+        let s = Strip::new(0.0, 0.0);
+        assert_eq!(s.set_volume_db(20.0), MAX_VOLUME_DB);
+        assert_eq!(s.set_volume_db(f32::NAN), MAX_VOLUME_DB);
+        assert_eq!(s.set_pan(-3.0), -1.0);
+        s.set_mute(true);
+        assert_eq!(s.target_gains(false), (0.0, 0.0));
+        s.set_mute(false);
+        assert_eq!(s.target_gains(true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn peaks_hold_the_maximum_until_read() {
+        let s = Strip::new(0.0, 0.0);
+        s.note_peaks(0.25, -0.5);
+        s.note_peaks(0.75, 0.1);
+        s.note_peaks(f32::NAN, 0.2);
+        assert_eq!(s.take_peaks(), (0.75, 0.5));
+        assert_eq!(s.take_peaks(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn ramp_moves_smoothly_to_the_target() {
+        let mut ramp = Ramp { l: 1.0, r: 1.0 };
+        let (mut l, mut r) = (vec![1.0f32; 4], vec![1.0f32; 4]);
+        ramp.apply((0.0, 1.0), &mut l, &mut r);
+        assert_eq!(l, vec![0.75, 0.5, 0.25, 0.0]);
+        assert_eq!(r, vec![1.0; 4]);
+        // next block starts where this one ended
+        let (mut l, mut r) = (vec![1.0f32; 4], vec![1.0f32; 4]);
+        ramp.apply((0.0, 1.0), &mut l, &mut r);
+        assert_eq!(l, vec![0.0; 4]);
+    }
+}

@@ -1,21 +1,20 @@
 //! The engine: everything that runs on the audio thread, glued together.
 //!
-//! Per block it drains control commands, collects live MIDI and sequencer
-//! events, runs the graph and advances the clock. The control side talks to
-//! it only through a lock-free ring buffer (commands in) and atomics (status
-//! out), so the audio thread never waits on a lock.
+//! Per block it drains control commands, hands live MIDI to the selected
+//! track and each clip's events to its track, runs the graph (tracks and
+//! mixer) and advances the clock. The control side talks to it only through
+//! a lock-free ring buffer (commands in) and atomics (status and mixer out),
+//! so the audio thread never waits on a lock.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::event::{EventBuffer, MidiEvent};
+use crate::event::MidiEvent;
 use crate::graph::{BlockInfo, Graph};
-use crate::sequence::{Sequence, Sequencer};
+use crate::mixer::Mixer;
 use crate::transport::Transport;
 
-/// Max events per block (live MIDI plus sequencer). Anything past it is
-/// dropped and counted rather than allocated for.
-pub const EVENT_CAPACITY: usize = 1024;
+pub use crate::graph::EVENT_CAPACITY;
 const COMMAND_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,6 +66,7 @@ impl EngineStatus {
 pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
     status: Arc<EngineStatus>,
+    mixer: Arc<Mixer>,
 }
 
 impl EngineHandle {
@@ -79,6 +79,11 @@ impl EngineHandle {
 
     pub fn status(&self) -> &Arc<EngineStatus> {
         &self.status
+    }
+
+    /// Faders, pans, mutes, solos, meters and which track the keyboard plays.
+    pub fn mixer(&self) -> &Arc<Mixer> {
+        &self.mixer
     }
 
     /// Sends `Shutdown` and waits (sleeping, on the control thread) until the
@@ -105,26 +110,23 @@ impl EngineHandle {
 pub struct Engine {
     graph: Graph,
     transport: Transport,
-    sequencer: Sequencer,
     commands: rtrb::Consumer<Command>,
     status: Arc<EngineStatus>,
-    events: EventBuffer,
     steady_time: u64,
     shut_down: bool,
 }
 
 impl Engine {
     /// Builds the engine and its control handle. Call before audio starts.
-    pub fn new(graph: Graph, transport: Transport, sequence: Sequence) -> (Engine, EngineHandle) {
+    pub fn new(mut graph: Graph, transport: Transport) -> (Engine, EngineHandle) {
         let (producer, consumer) = rtrb::RingBuffer::new(COMMAND_CAPACITY);
         let status = Arc::new(EngineStatus::default());
+        let mixer = graph.freeze();
         let engine = Engine {
             graph,
             transport,
-            sequencer: Sequencer::new(sequence),
             commands: consumer,
             status: status.clone(),
-            events: EventBuffer::with_capacity(EVENT_CAPACITY),
             steady_time: 0,
             shut_down: false,
         };
@@ -134,6 +136,7 @@ impl Engine {
             EngineHandle {
                 commands: producer,
                 status,
+                mixer,
             },
         )
     }
@@ -179,7 +182,7 @@ impl Engine {
         out_r: &mut [f32],
     ) {
         let frames = out_l.len();
-        self.events.clear();
+        self.graph.begin_block();
 
         while let Ok(cmd) = self.commands.pop() {
             self.apply(cmd);
@@ -190,21 +193,16 @@ impl Engine {
             return;
         }
 
-        for ev in live {
-            let offset = ev.offset.saturating_sub(live_base).min(frames as u32 - 1);
-            self.events.push(MidiEvent::new(offset, ev.data));
-        }
+        self.graph.route_live(live, live_base, frames);
 
         if self.transport.is_playing() {
             let (b0, b1) = self.transport.block_range(frames);
             let spb = self.transport.samples_per_beat();
-            self.sequencer.render(b0, b1, spb, frames, &mut self.events);
+            self.graph.render_clips(b0, b1, spb, frames);
         }
-        self.events.sort_by_offset();
 
         let info = self.block_info(frames);
-        self.graph
-            .process(&info, self.events.as_slice(), out_l, out_r);
+        self.graph.process(&info, out_l, out_r);
 
         self.transport.advance(frames);
         self.steady_time += frames as u64;
@@ -216,10 +214,10 @@ impl Engine {
             Command::Play => self.transport.play(),
             Command::Stop => {
                 self.transport.stop();
-                self.sequencer.release_all(0, &mut self.events);
+                self.graph.release_clips();
             }
             Command::Rewind => {
-                self.sequencer.release_all(0, &mut self.events);
+                self.graph.release_clips();
                 self.transport.locate(0.0);
             }
             Command::SetTempo(bpm) => self.transport.set_tempo(bpm),
@@ -227,14 +225,11 @@ impl Engine {
                 if !self.shut_down {
                     self.transport.stop();
                     // let the nodes hear the note offs before they stop
-                    self.sequencer.release_all(0, &mut self.events);
-                    if !self.events.is_empty() {
-                        let info = self.block_info(1);
-                        let (mut l, mut r) = ([0.0f32; 1], [0.0f32; 1]);
-                        self.graph
-                            .process(&info, self.events.as_slice(), &mut l, &mut r);
-                        self.events.clear();
-                    }
+                    self.graph.release_all();
+                    let info = self.block_info(1);
+                    let (mut l, mut r) = ([0.0f32; 1], [0.0f32; 1]);
+                    self.graph.process(&info, &mut l, &mut r);
+                    self.graph.begin_block();
                     self.graph.shutdown();
                     self.shut_down = true;
                     self.publish();
@@ -257,7 +252,7 @@ impl Engine {
             bar_start_beats: t.bar_start_beats(),
             bar_number: (t.bar_beat().0 - 1) as i32,
             beats_per_bar: t.beats_per_bar(),
-            loop_end_beats: self.sequencer.sequence().length_beats(),
+            loop_end_beats: self.graph.longest_clip_beats(),
         }
     }
 
@@ -271,20 +266,21 @@ impl Engine {
             .store(self.transport.tempo().to_bits(), Ordering::Relaxed);
         s.steady_time.store(self.steady_time, Ordering::Relaxed);
         s.dropped_events
-            .store(self.events.dropped(), Ordering::Relaxed);
+            .store(self.graph.dropped_events(), Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{Node, TestTone};
+    use crate::graph::{Node, TestTone, TrackSetup};
+    use crate::sequence::Sequence;
     use std::sync::Mutex;
 
     fn engine_with(node: Box<dyn Node>, seq: Sequence) -> (Engine, EngineHandle) {
         let mut g = Graph::new(256);
-        g.add_node(node, 1.0);
-        Engine::new(g, Transport::new(48_000.0, 120.0), seq)
+        g.add_track(TrackSetup::new("test", node, seq));
+        Engine::new(g, Transport::new(48_000.0, 120.0))
     }
 
     fn rms(x: &[f32]) -> f32 {
@@ -311,7 +307,7 @@ mod tests {
         e.process(&[], &mut l, &mut r);
         assert_eq!(rms(&l), 0.0);
         assert!(!h.status().is_playing());
-        assert!(!e.sequencer.has_active_notes());
+        assert!(!e.graph.has_active_clip_notes());
     }
 
     #[test]

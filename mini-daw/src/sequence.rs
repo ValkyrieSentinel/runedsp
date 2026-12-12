@@ -94,10 +94,142 @@ impl Sequence {
         Self::new(events, 8.0)
     }
 
+    /// A built-in demo clip by name (see `DEMO_CLIPS`): two bars in A minor
+    /// then F major, made to be played together.
+    pub fn demo_clip(name: &str) -> Option<Self> {
+        let chords: [[u8; 3]; 2] = [[57, 60, 64], [53, 57, 60]];
+        let roots = [33u8, 29];
+        let mut events = Vec::new();
+        let mut note = |beat: f64, len: f64, key: u8, vel: u8| {
+            events.push(SeqEvent {
+                beat,
+                data: [0x90, key, vel],
+            });
+            events.push(SeqEvent {
+                beat: beat + len,
+                data: [0x80, key, 0],
+            });
+        };
+        match name {
+            "arp" => return Some(Self::demo()),
+            "bass" => {
+                for (bar, root) in roots.iter().enumerate() {
+                    for step in 0..8 {
+                        let beat = bar as f64 * 4.0 + step as f64 * 0.5;
+                        let key = root + if step % 4 == 3 { 12 } else { 0 };
+                        note(beat, 0.4, key, if step % 2 == 0 { 115 } else { 90 });
+                    }
+                }
+            }
+            "pad" => {
+                for (bar, chord) in chords.iter().enumerate() {
+                    for key in chord {
+                        note(bar as f64 * 4.0, 3.9, *key, 80);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(Self::new(events, 8.0))
+    }
+
     /// Reads a Standard MIDI File (all tracks merged). The loop length is the
     /// last event rounded up to whole 4/4 bars. Files with SMPTE timing are not
     /// supported yet.
     pub fn from_smf(bytes: &[u8]) -> Result<Self, String> {
+        let smf = SmfData::parse(bytes)?;
+        let events = smf.events.iter().map(|(_, e)| *e).collect();
+        let mut seq = Self::new(events, smf.length);
+        seq.file_tempo = smf.tempo;
+        Ok(seq)
+    }
+
+    /// Reads a Standard MIDI File as separate parts, one per track that holds
+    /// notes or other channel messages. A single-track file that uses several
+    /// MIDI channels is split by channel instead. All parts share the same
+    /// loop length so they stay in step.
+    pub fn smf_parts(bytes: &[u8]) -> Result<Vec<MidiPart>, String> {
+        let smf = SmfData::parse(bytes)?;
+        let mut tracks: Vec<usize> = smf.events.iter().map(|(t, _)| *t).collect();
+        tracks.sort_unstable();
+        tracks.dedup();
+        let mut channels: Vec<u8> = smf.events.iter().map(|(_, e)| e.data[0] & 0x0F).collect();
+        channels.sort_unstable();
+        channels.dedup();
+
+        let mut parts = Vec::new();
+        let mut add = |name: String, pick: &dyn Fn(usize, &SeqEvent) -> bool| {
+            let events: Vec<SeqEvent> = smf
+                .events
+                .iter()
+                .filter(|(t, e)| pick(*t, e))
+                .map(|(_, e)| *e)
+                .collect();
+            let mut sequence = Self::new(events, smf.length);
+            sequence.file_tempo = smf.tempo;
+            parts.push(MidiPart { name, sequence });
+        };
+        if tracks.len() > 1 {
+            for t in tracks {
+                let name = smf.names.get(t).cloned().flatten();
+                let name = name.unwrap_or_else(|| format!("track {}", t + 1));
+                add(name, &|tr, _| tr == t);
+            }
+        } else if channels.len() > 1 {
+            for c in channels {
+                add(format!("channel {}", c + 1), &|_, e| e.data[0] & 0x0F == c);
+            }
+        } else {
+            let name = tracks
+                .first()
+                .and_then(|t| smf.names.get(*t).cloned().flatten())
+                .unwrap_or_else(|| "midi".to_string());
+            add(name, &|_, _| true);
+        }
+        Ok(parts)
+    }
+
+    pub fn length_beats(&self) -> f64 {
+        self.length_beats
+    }
+
+    pub fn file_tempo(&self) -> Option<f64> {
+        self.file_tempo
+    }
+
+    pub fn events(&self) -> &[SeqEvent] {
+        &self.events
+    }
+
+    /// Events with `start <= beat < end`, within one pass of the loop.
+    pub fn events_between(&self, start: f64, end: f64) -> &[SeqEvent] {
+        let lo = self.events.partition_point(|e| e.beat < start);
+        let hi = self.events.partition_point(|e| e.beat < end);
+        &self.events[lo..hi.max(lo)]
+    }
+}
+
+/// The names `Sequence::demo_clip` knows.
+pub const DEMO_CLIPS: &[&str] = &["bass", "arp", "pad"];
+
+/// One part of a MIDI file, see `Sequence::smf_parts`.
+#[derive(Debug, Clone)]
+pub struct MidiPart {
+    pub name: String,
+    pub sequence: Sequence,
+}
+
+/// A MIDI file read into beats, before it is split or merged.
+struct SmfData {
+    /// (track index, event)
+    events: Vec<(usize, SeqEvent)>,
+    names: Vec<Option<String>>,
+    tempo: Option<f64>,
+    length: f64,
+}
+
+impl SmfData {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
         use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
         let smf = Smf::parse(bytes).map_err(|e| format!("not a valid MIDI file: {e}"))?;
@@ -110,9 +242,11 @@ impl Sequence {
         }
 
         let mut events = Vec::new();
-        let mut file_tempo = None;
+        let mut names = Vec::new();
+        let mut tempo = None;
         let mut last_beat: f64 = 0.0;
-        for track in &smf.tracks {
+        for (index, track) in smf.tracks.iter().enumerate() {
+            let mut name = None;
             let mut tick: u64 = 0;
             for ev in track {
                 tick += ev.delta.as_int() as u64;
@@ -141,16 +275,23 @@ impl Sequence {
                             }
                         };
                         last_beat = last_beat.max(beat);
-                        events.push(SeqEvent { beat, data });
+                        events.push((index, SeqEvent { beat, data }));
                     }
                     TrackEventKind::Meta(MetaMessage::Tempo(us_per_beat))
-                        if file_tempo.is_none() && us_per_beat.as_int() > 0 =>
+                        if tempo.is_none() && us_per_beat.as_int() > 0 =>
                     {
-                        file_tempo = Some(60_000_000.0 / us_per_beat.as_int() as f64);
+                        tempo = Some(60_000_000.0 / us_per_beat.as_int() as f64);
+                    }
+                    TrackEventKind::Meta(MetaMessage::TrackName(raw)) if name.is_none() => {
+                        let n = String::from_utf8_lossy(raw).trim().to_string();
+                        if !n.is_empty() {
+                            name = Some(n);
+                        }
                     }
                     _ => {}
                 }
             }
+            names.push(name);
         }
 
         let bars = (last_beat / 4.0).ceil().max(1.0);
@@ -160,28 +301,12 @@ impl Sequence {
         } else {
             bars * 4.0
         };
-        let mut seq = Self::new(events, length);
-        seq.file_tempo = file_tempo;
-        Ok(seq)
-    }
-
-    pub fn length_beats(&self) -> f64 {
-        self.length_beats
-    }
-
-    pub fn file_tempo(&self) -> Option<f64> {
-        self.file_tempo
-    }
-
-    pub fn events(&self) -> &[SeqEvent] {
-        &self.events
-    }
-
-    /// Events with `start <= beat < end`, within one pass of the loop.
-    pub fn events_between(&self, start: f64, end: f64) -> &[SeqEvent] {
-        let lo = self.events.partition_point(|e| e.beat < start);
-        let hi = self.events.partition_point(|e| e.beat < end);
-        &self.events[lo..hi.max(lo)]
+        Ok(Self {
+            events,
+            names,
+            tempo,
+            length,
+        })
     }
 }
 
@@ -243,7 +368,7 @@ impl Sequencer {
                     .clamp(0.0, max_offset);
                 let ev = MidiEvent::new(offset as u32, e.data);
                 if out.push(ev) {
-                    track(&mut self.active, &ev);
+                    note_bits(&mut self.active, &ev);
                 }
             }
             start = seg_end;
@@ -265,7 +390,8 @@ impl Sequencer {
     }
 }
 
-fn track(active: &mut [u128; 16], ev: &MidiEvent) {
+/// Keeps one bit per held key per channel up to date.
+pub(crate) fn note_bits(active: &mut [u128; 16], ev: &MidiEvent) {
     let ch = ev.channel() as usize;
     if let Some((key, _)) = ev.as_note_on() {
         active[ch] |= 1u128 << (key & 0x7F);
@@ -406,5 +532,86 @@ mod tests {
         );
 
         assert!(Sequence::from_smf(b"not midi").is_err());
+    }
+
+    fn note_track(name: Option<&'static str>, ch: u8, key: u8, at: u32) -> Vec<midly::TrackEvent<'static>> {
+        use midly::num::{u4, u7, u28};
+        use midly::{MetaMessage, MidiMessage, TrackEvent, TrackEventKind};
+        let mut t = Vec::new();
+        if let Some(n) = name {
+            t.push(TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::TrackName(n.as_bytes())),
+            });
+        }
+        let midi = |delta: u32, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(ch),
+                message,
+            },
+        };
+        t.push(midi(at, MidiMessage::NoteOn { key: u7::new(key), vel: u7::new(100) }));
+        t.push(midi(480, MidiMessage::NoteOff { key: u7::new(key), vel: u7::new(0) }));
+        t.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        t
+    }
+
+    fn write(format: midly::Format, tracks: Vec<Vec<midly::TrackEvent<'static>>>) -> Vec<u8> {
+        use midly::num::u15;
+        let smf = midly::Smf {
+            header: midly::Header::new(format, midly::Timing::Metrical(u15::new(480))),
+            tracks,
+        };
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn smf_parts_split_by_track_and_share_the_length() {
+        let bytes = write(
+            midly::Format::Parallel,
+            vec![
+                vec![], // a tempo-only conductor track has no notes: no part
+                note_track(Some("Bass"), 0, 36, 0),
+                note_track(None, 1, 60, 480 * 6), // second bar
+            ],
+        );
+        let parts = Sequence::smf_parts(&bytes).unwrap();
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Bass", "track 3"]);
+        assert!(parts.iter().all(|p| p.sequence.length_beats() == 8.0));
+        assert_eq!(parts[0].sequence.events()[0].data, [0x90, 36, 100]);
+        assert_eq!(parts[1].sequence.events()[0].beat, 6.0);
+    }
+
+    #[test]
+    fn smf_parts_split_a_single_track_by_channel() {
+        let mut t = note_track(Some("All"), 0, 36, 0);
+        let end = t.pop().unwrap();
+        t.extend(note_track(None, 9, 38, 0).into_iter().take(2));
+        t.push(end);
+        let parts = Sequence::smf_parts(&write(midly::Format::SingleTrack, vec![t])).unwrap();
+        let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["channel 1", "channel 10"]);
+
+        let one = Sequence::smf_parts(&write(midly::Format::SingleTrack, vec![note_track(Some("Lead"), 0, 60, 0)]))
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, "Lead");
+    }
+
+    #[test]
+    fn demo_clips_exist_and_line_up() {
+        for name in DEMO_CLIPS {
+            let clip = Sequence::demo_clip(name).unwrap();
+            assert_eq!(clip.length_beats(), 8.0, "{name}");
+            assert!(!clip.events().is_empty());
+        }
+        assert!(Sequence::demo_clip("nope").is_none());
     }
 }
