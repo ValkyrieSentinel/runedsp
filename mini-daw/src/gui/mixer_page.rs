@@ -317,13 +317,13 @@ fn param_row(ui: &mut egui::Ui, spec: &ParamSpec, value: f32) -> Option<f32> {
 }
 
 /// The inverse of `ParamSpec::from_normalized`.
-fn normalized(spec: &ParamSpec, v: f32) -> f32 {
+pub(super) fn normalized(spec: &ParamSpec, v: f32) -> f32 {
     let n = ((v - spec.min) / (spec.max - spec.min)).clamp(0.0, 1.0);
     if spec.skew == 1.0 { n } else { n.powf(spec.skew) }
 }
 
 /// A value rounded for the eye: three significant figures or so.
-fn short_value(spec: &ParamSpec, v: f32) -> String {
+pub(super) fn short_value(spec: &ParamSpec, v: f32) -> String {
     match spec.kind {
         ParamKind::Float => {
             let a = v.abs();
