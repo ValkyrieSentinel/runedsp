@@ -7,7 +7,7 @@
 //! transport stops and rendering goes on until the reverb and delay have died
 //! away (the tail), up to `MAX_TAIL_SECONDS`.
 //!
-//! MIDI export writes each track's clip, looped to the same length, as one
+//! MIDI export writes what each track plays along the song as one
 //! MIDI track (see `midi_out`).
 
 use std::path::Path;
@@ -134,14 +134,8 @@ pub fn export(spec: &ProjectSpec, path: &Path, settings: &Settings) -> Result<Re
     }
     let spec = audible(spec, settings.track)?;
 
-    // the clips, for the song length and the MIDI file
-    let mut clips = Vec::new();
-    let mut file_tempo = None;
-    for t in &spec.tracks {
-        let clip = t.clip.load().map_err(|e| format!("track {:?}: {e}", t.name))?;
-        file_tempo = file_tempo.or(clip.file_tempo());
-        clips.push(clip);
-    }
+    // what each track plays along the song, for its length and the MIDI file
+    let (clips, _, file_tempo) = crate::project::arrangement(&spec)?;
     let tempo = spec.tempo.or(file_tempo).unwrap_or(120.0);
     let beats = song_beats(&clips, settings.length, tempo)?;
     let seconds = beats * 60.0 / tempo;

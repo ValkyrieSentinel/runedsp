@@ -14,7 +14,7 @@ use crate::export::{self, Length, Settings};
 use crate::fx::{FxChainControls, FxKind, REVERB_PARAMS};
 use crate::midi_out::{self, MidiPart};
 use crate::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
-use crate::project::{self, ClipSpec, Session};
+use crate::project::{self, ClipSpec, ItemSpec, Session};
 use crate::sequence::{SeqEvent, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, SynthParams};
 
@@ -97,6 +97,15 @@ pub fn clip_text(c: &ClipSpec, beats: f64) -> String {
     format!("{what} ({} bars)", trim(beats / 4.0))
 }
 
+/// What a track plays along the song, in a few words.
+pub fn items_text(t: &crate::project::SessionTrack) -> String {
+    match (t.spec.items.as_slice(), t.clips.as_slice()) {
+        ([], _) => "no clip".into(),
+        ([i], [c]) if i.length.is_none() => clip_text(&i.clip, c.length_beats()),
+        (items, _) => format!("{} clips", items.len()),
+    }
+}
+
 pub fn trim(x: f64) -> String {
     let s = format!("{x:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -119,7 +128,7 @@ pub fn print_tracks(con: &Console, session: &Session, mixer: &Mixer) {
             if s.is_soloed() { "S" } else { "." },
             if s.send_db() <= MIN_VOLUME_DB { "off".to_string() } else { db_text(s.send_db()) },
             fx_summary(s.fx()),
-            clip_text(&t.spec.clip, t.clip_beats),
+            items_text(t),
         );
     }
     say!(con, 
@@ -404,15 +413,44 @@ pub fn parse_grid(text: &str) -> Option<f64> {
 
 /// A free name for a take: `bass-take1.mid`, `bass-take2.mid`, ...
 pub fn take_file(dir: &Path, track: &str) -> PathBuf {
+    clip_file(dir, track, "take")
+}
+
+/// A free file name for a track's edited clip: `bass-edit1.mid`, ...
+pub fn edit_file(dir: &Path, track: &str) -> PathBuf {
+    clip_file(dir, track, "edit")
+}
+
+fn clip_file(dir: &Path, track: &str, kind: &str) -> PathBuf {
     let name: String = track
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
     let name = if name.is_empty() { "track".to_string() } else { name };
     (1..)
-        .map(|n| dir.join(format!("{name}-take{n}.mid")))
+        .map(|n| dir.join(format!("{name}-{kind}{n}.mid")))
         .find(|p| !p.exists())
         .expect("some name is free")
+}
+
+/// Sends the engine what every changed track plays along the song (every
+/// track when the song's length changed). False if the engine had no room
+/// for all of them; call again later for the rest.
+pub fn send_song(session: &mut Session, handle: &mut EngineHandle) -> bool {
+    let song = session.song_beats();
+    if song != session.sent_beats {
+        session.unsent.iter_mut().for_each(|u| *u = true);
+        session.sent_beats = song;
+    }
+    for i in 0..session.tracks.len() {
+        if session.unsent[i] {
+            if handle.set_clip(i, session.laid_out(i)).is_err() {
+                return false;
+            }
+            session.unsent[i] = false;
+        }
+    }
+    true
 }
 
 /// `rec`, `rec stop [1/16]`, `rec cancel`.
@@ -479,40 +517,31 @@ pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHand
                 say!(con, "nothing was played, the clip stays as it was");
                 return Outcome::Done;
             }
-            // the song's loop: the take loops in step with the other clips
-            let unit = session
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != take.track)
-                .map(|(_, t)| t.clip_beats)
-                .fold(4.0, f64::max);
-            let clip = Sequence::from_take(&take.events, take.start, end, unit, grid);
+            // the take starts at the bar recording started in, as it was
+            // heard: the song loops, the song position goes on counting
+            let song = session.song_beats();
+            let clip = Sequence::from_take(&take.events, take.start, end, 4.0, grid);
+            let at = ((take.start / 4.0).floor().max(0.0) * 4.0).rem_euclid(song);
             let name = session.tracks[take.track].spec.name.clone();
             let file = take_file(&studio.dir, &name);
-            let bytes = midi_out::write_smf(
-                &[MidiPart { name: &name, clip: &clip }],
-                handle.status().tempo(),
-                clip.length_beats(),
-            );
+            let beats = clip.length_beats();
+            let bytes = midi_out::write_smf(&[MidiPart { name: &name, clip: &clip }], handle.status().tempo(), beats);
             if let Err(e) = std::fs::write(&file, bytes) {
                 say!(con, "cannot save the take to {}: {e}", file.display());
                 return Outcome::Done;
             }
-            let beats = clip.length_beats();
-            let t = &mut session.tracks[take.track];
-            t.spec.clip = ClipSpec::Midi { path: file.clone(), part: None };
-            t.clip_beats = beats;
-            if handle.set_clip(take.track, clip).is_err() {
-                say!(con, "engine busy; the take is saved in {}", file.display());
-                return Outcome::Done;
-            }
+            session.clear_range(take.track, at, at + beats);
+            let item = ItemSpec::at(ClipSpec::Midi { path: file.clone(), part: None }, at, beats);
+            session.add_item(take.track, item, clip);
+            let sent = send_song(session, handle);
             say!(con, 
-                "{name}: the take is its clip now ({} bars, {notes} notes{}), saved as {}. \
-                 `save-project` keeps it in the song",
+                "{name}: the take is on the track from bar {} ({} bars, {notes} notes{}), saved as {}. \
+                 `save-project` keeps it in the song{}",
+                (at / 4.0) as u64 + 1,
                 trim(beats / 4.0),
                 if grid.is_some() { ", on the grid" } else { "" },
-                file.display()
+                file.display(),
+                if sent { "" } else { " (engine busy, it plays once there is room)" }
             );
             Outcome::Done
         }
@@ -773,7 +802,7 @@ pub fn print_lineup(con: &Console, session: &Session) {
             i + 1,
             t.spec.name,
             t.instrument_name,
-            clip_text(&t.spec.clip, t.clip_beats)
+            items_text(t)
         );
     }
 }
