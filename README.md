@@ -20,6 +20,7 @@ I started this because I wanted to understand how synthesizers actually work —
 - **8-voice polyphony** with voice stealing
 - **Wavetable oscillator** with morph between 16 waveforms
 - **TPT state-variable filter** (lowpass/bandpass/highpass)
+- **Moog-style 4-pole ladder filter** (ZDF, input saturation, self-oscillates at max resonance)
 - **Asymmetric waveshaper** for distortion
 - **ADSR envelope** with multiple curve shapes
 - **LFO** modulating wavetable morph

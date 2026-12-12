@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=zig_dsp/src/poly.zig");
     println!("cargo:rerun-if-changed=zig_dsp/src/engine.zig");
     println!("cargo:rerun-if-changed=zig_dsp/src/filter.zig");
+    println!("cargo:rerun-if-changed=zig_dsp/src/ladder.zig");
     println!("cargo:rerun-if-changed=zig_dsp/src/shaper.zig");
     println!("cargo:rerun-if-changed=zig_dsp/src/envelope.zig");
     println!("cargo:rerun-if-changed=zig_dsp/src/lfo.zig");

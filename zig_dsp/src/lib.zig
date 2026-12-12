@@ -1,6 +1,7 @@
 const std = @import("std");
 const poly = @import("poly.zig");
 const envelope = @import("envelope.zig");
+const engine = @import("engine.zig");
 
 const c = @cImport({
     @cInclude("stdio.h");
@@ -61,6 +62,21 @@ export fn runedsp_set_resonance(handle: ?*anyopaque, res: f32) void {
 }
 export fn runedsp_set_filter_drive(handle: ?*anyopaque, drive: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setFilterDrive(drive);
+}
+export fn runedsp_set_filter_type(handle: ?*anyopaque, filter_type: u8) void {
+    if (handle) |ptr| {
+        const ft: engine.FilterType = switch (filter_type) {
+            1 => .ladder,
+            else => .svf,
+        };
+        @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setFilterType(ft);
+    }
+}
+export fn runedsp_set_ladder_resonance(handle: ?*anyopaque, res: f32) void {
+    if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setLadderResonance(res);
+}
+export fn runedsp_set_ladder_drive(handle: ?*anyopaque, drive: f32) void {
+    if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setLadderDrive(drive);
 }
 export fn runedsp_set_shaper_drive(handle: ?*anyopaque, drive: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setShaperDrive(drive);

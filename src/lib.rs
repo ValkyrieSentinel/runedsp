@@ -15,6 +15,15 @@ pub enum CurveShape {
     #[name = "S-Curve"]
     SCurve,
 }
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq)]
+pub enum FilterType {
+    #[name = "SVF"]
+    Svf,
+    #[name = "Ladder (Moog)"]
+    Ladder,
+}
+
 unsafe extern "C" {
     fn runedsp_init(sample_rate: f32) -> *mut c_void;
     fn runedsp_free(handle: *mut c_void);
@@ -27,6 +36,9 @@ unsafe extern "C" {
     fn runedsp_set_cutoff(handle: *mut c_void, cutoff: f32);
     fn runedsp_set_resonance(handle: *mut c_void, res: f32);
     fn runedsp_set_filter_drive(handle: *mut c_void, drive: f32);
+    fn runedsp_set_filter_type(handle: *mut c_void, filter_type: u8);
+    fn runedsp_set_ladder_resonance(handle: *mut c_void, res: f32);
+    fn runedsp_set_ladder_drive(handle: *mut c_void, drive: f32);
     fn runedsp_set_shaper_drive(handle: *mut c_void, drive: f32);
     fn runedsp_set_shaper_asymmetry(handle: *mut c_void, asym: f32);
     fn runedsp_set_morph(handle: *mut c_void, morph: f32);
@@ -96,6 +108,9 @@ struct RuneParams {
     #[id = "cutoff"] pub cutoff: FloatParam,
     #[id = "resonance"] pub resonance: FloatParam,
     #[id = "filter_drive"] pub filter_drive: FloatParam,
+    #[id = "filter_type"] pub filter_type: EnumParam<FilterType>,
+    #[id = "ladder_resonance"] pub ladder_resonance: FloatParam,
+    #[id = "ladder_drive"] pub ladder_drive: FloatParam,
     #[id = "shaper_drive"] pub shaper_drive: FloatParam,
     #[id = "shaper_asym"] pub shaper_asym: FloatParam,
     #[id = "morph"] pub morph: FloatParam,
@@ -136,6 +151,9 @@ impl Default for RuneParams {
             cutoff: FloatParam::new("Filter Cutoff", 1500.0, FloatRange::Skewed { min: 20.0, max: 20000.0, factor: 0.25 }).with_unit(" Hz"),
             resonance: FloatParam::new("Filter Resonance", 1.0, FloatRange::Linear { min: 0.1, max: 14.9 }),
             filter_drive: FloatParam::new("Filter Drive", 1.0, FloatRange::Linear { min: 1.0, max: 10.0 }),
+            filter_type: EnumParam::new("Filter Type", FilterType::Svf),
+            ladder_resonance: FloatParam::new("Ladder Resonance", 1.0, FloatRange::Linear { min: 0.0, max: 4.0 }),
+            ladder_drive: FloatParam::new("Ladder Drive", 1.0, FloatRange::Linear { min: 1.0, max: 8.0 }),
             shaper_drive: FloatParam::new("Shaper Drive", 2.0, FloatRange::Linear { min: 1.0, max: 20.0 }),
             shaper_asym: FloatParam::new("Shaper Asymmetry", 0.15, FloatRange::Linear { min: -0.5, max: 0.5 }),
             morph: FloatParam::new("Wavetable Morph", 0.0, FloatRange::Linear { min: 0.0, max: 15.0 }),
@@ -240,6 +258,13 @@ impl Plugin for RuneDsp {
             runedsp_set_cutoff(handle, p.cutoff.value());
             runedsp_set_resonance(handle, p.resonance.value());
             runedsp_set_filter_drive(handle, p.filter_drive.value());
+            let filter_type_u8 = match p.filter_type.value() {
+                FilterType::Svf => 0,
+                FilterType::Ladder => 1,
+            };
+            runedsp_set_filter_type(handle, filter_type_u8);
+            runedsp_set_ladder_resonance(handle, p.ladder_resonance.value());
+            runedsp_set_ladder_drive(handle, p.ladder_drive.value());
             runedsp_set_shaper_drive(handle, p.shaper_drive.value());
             runedsp_set_shaper_asymmetry(handle, p.shaper_asym.value());
             runedsp_set_morph(handle, p.morph.value());
