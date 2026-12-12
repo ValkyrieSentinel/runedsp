@@ -55,7 +55,7 @@ EXPORT (no JACK needed; give --render more than once for several files):
     --render FILE       Export the song: FILE.wav, .flac, .mp3 or .mid
                         (MP3 needs a build with --features mp3)
     --track N|NAME      Only this track (with its reverb send)
-    --loops N           Length in passes of the longest clip (default 1)
+    --loops N           Length in passes of the song (default 1)
     --bars N            Length in 4/4 bars
     --seconds N         Exact length in seconds, no tail
     --no-tail           Stop at the end of the song; by default the reverb

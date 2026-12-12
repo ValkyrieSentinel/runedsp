@@ -71,7 +71,7 @@ impl Format {
 /// How long the song is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Length {
-    /// Passes of the longest clip.
+    /// Passes of the song.
     Loops(f64),
     /// 4/4 bars.
     Bars(f64),
