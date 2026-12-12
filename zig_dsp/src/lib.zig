@@ -224,7 +224,10 @@ export fn runedsp_process(handle: ?*anyopaque, output_ptr: [*c]f32, num_floats: 
 
         while (i < num_floats) {
             const remaining_floats = num_floats - i;
-            const frames_to_process = @min(poly.VECTOR_SIZE, remaining_floats / 2);
+            // Explicit usize: @min with the comptime 8 would narrow the result to u4,
+            // and `* 2` below then wraps to 0 in release builds, so `i` never advances
+            // and the audio thread spins forever (DAW freezes).
+            const frames_to_process: usize = @min(poly.VECTOR_SIZE, remaining_floats / 2);
 
             if (frames_to_process == 0) break;
 
