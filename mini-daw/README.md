@@ -104,7 +104,17 @@ output. Drag a knob up or right to turn it (Shift for fine steps),
 double-click it for its default; hover for the full name and value. On top
 are the tracks to pick from, the built-in presets, a file to open or save a
 preset with, and reset. A track that plays a CLAP plugin says so; its own
-window is not supported yet. The command line at the bottom takes every command below, and F2
+window is not supported yet.
+
+Under the knobs is a keyboard that plays the selected track, like a MIDI
+keyboard would: R records it too. Click a key, or drag across them; a key
+plays harder towards its front edge. With `keys` on, the computer keyboard
+plays it while the synth page is open: Z S X D C V G B H N J M is the lowest
+octave shown, Q 2 W 3 E R 5 T 6 Y 7 U and I 9 O 0 P the next, and Left and
+Right move the octaves. Those letters then play notes instead of their
+shortcuts, so record with the button on top. `vel` sets how hard they play.
+
+The command line at the bottom takes every command below, and F2
 shows what they answered.
 
 ```bash
@@ -312,5 +322,5 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
 restart, MIDI output, and in the window moving and editing clips, dialogs for
-opening, saving and exporting, a keyboard on screen, and a piano roll. A real-time safety layer (guarding the
+opening, saving and exporting, and a piano roll. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

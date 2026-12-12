@@ -6,6 +6,9 @@
 //! a lock-free ring buffer (commands in) and atomics (status and mixer out),
 //! so the audio thread never waits on a lock.
 //!
+//! The window's keyboard sends notes through a queue of its own; they join
+//! the live MIDI at the start of the next block.
+//!
 //! Two more lock-free queues carry clips: recorded notes go out to the
 //! control side while a take is running, and new clips come in (the old clip
 //! goes back out, so it is freed off the audio thread).
@@ -13,7 +16,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::event::MidiEvent;
+use crate::event::{EventBuffer, MidiEvent};
 use crate::graph::{BlockInfo, Graph};
 use crate::mixer::Mixer;
 use crate::sequence::{SeqEvent, Sequence};
@@ -24,6 +27,8 @@ const COMMAND_CAPACITY: usize = 256;
 /// Recorded events the control side has not collected yet.
 const RECORD_CAPACITY: usize = 8192;
 const CLIP_CAPACITY: usize = 16;
+/// Notes from the window's keyboard waiting for the next block.
+const NOTE_CAPACITY: usize = 256;
 
 /// A new clip for a track, on its way to the audio thread (or the old clip
 /// on its way back).
@@ -89,6 +94,7 @@ pub struct EngineHandle {
     recorded: rtrb::Consumer<SeqEvent>,
     clips: rtrb::Producer<ClipSwap>,
     old_clips: rtrb::Consumer<ClipSwap>,
+    notes: rtrb::Producer<[u8; 3]>,
     status: Arc<EngineStatus>,
     mixer: Arc<Mixer>,
 }
@@ -99,6 +105,13 @@ impl EngineHandle {
         self.commands
             .push(cmd)
             .map_err(|rtrb::PushError::Full(c)| c)
+    }
+
+    /// Plays a MIDI message (a note on or off) as if it came in live, on the
+    /// selected track, from the next block on. Recorded like live MIDI too.
+    /// Fails only if the queue is full.
+    pub fn send_midi(&mut self, data: [u8; 3]) -> Result<(), [u8; 3]> {
+        self.notes.push(data).map_err(|rtrb::PushError::Full(d)| d)
     }
 
     pub fn status(&self) -> &Arc<EngineStatus> {
@@ -161,6 +174,9 @@ pub struct Engine {
     recording: bool,
     clips: rtrb::Consumer<ClipSwap>,
     old_clips: rtrb::Producer<ClipSwap>,
+    notes: rtrb::Consumer<[u8; 3]>,
+    /// Live MIDI with the window's notes merged in; reserved up front.
+    merged: EventBuffer,
     status: Arc<EngineStatus>,
     steady_time: u64,
     shut_down: bool,
@@ -173,6 +189,7 @@ impl Engine {
         let (rec_tx, rec_rx) = rtrb::RingBuffer::new(RECORD_CAPACITY);
         let (clip_tx, clip_rx) = rtrb::RingBuffer::new(CLIP_CAPACITY);
         let (old_tx, old_rx) = rtrb::RingBuffer::new(CLIP_CAPACITY);
+        let (note_tx, note_rx) = rtrb::RingBuffer::new(NOTE_CAPACITY);
         let status = Arc::new(EngineStatus::default());
         let mixer = graph.freeze();
         let engine = Engine {
@@ -183,6 +200,8 @@ impl Engine {
             recording: false,
             clips: clip_rx,
             old_clips: old_tx,
+            notes: note_rx,
+            merged: EventBuffer::with_capacity(EVENT_CAPACITY + NOTE_CAPACITY),
             status: status.clone(),
             steady_time: 0,
             shut_down: false,
@@ -195,6 +214,7 @@ impl Engine {
                 recorded: rec_rx,
                 clips: clip_tx,
                 old_clips: old_rx,
+                notes: note_tx,
                 status,
                 mixer,
             },
@@ -213,6 +233,25 @@ impl Engine {
     /// with offsets relative to this block, sorted by offset. Blocks longer
     /// than the graph's `max_frames` are split.
     pub fn process(&mut self, live: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
+        if self.notes.is_empty() {
+            self.process_live(live, out_l, out_r);
+            return;
+        }
+        // the window's notes go first, at the start of the block
+        let mut merged = std::mem::replace(&mut self.merged, EventBuffer::with_capacity(0));
+        merged.clear();
+        while let Ok(data) = self.notes.pop() {
+            merged.push(MidiEvent::new(0, data));
+        }
+        for ev in live {
+            merged.push(*ev);
+        }
+        merged.sort_by_offset();
+        self.process_live(merged.as_slice(), out_l, out_r);
+        self.merged = merged;
+    }
+
+    fn process_live(&mut self, live: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
         let total = out_l.len().min(out_r.len());
         let chunk = self.graph.max_frames();
         let mut done = 0;
@@ -403,6 +442,21 @@ mod tests {
         h.send(Command::Locate(-3.0)).unwrap();
         e.process(&[], &mut l, &mut r);
         assert_eq!(h.status().position_beats(), 0.0);
+    }
+
+    #[test]
+    fn notes_from_the_window_play_like_live_midi() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let down = Arc::new(AtomicBool::new(false));
+        let (mut e, mut h) = engine_with(Box::new(Recorder(log.clone(), down)), Sequence::empty());
+        let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+        h.send_midi([0x90, 64, 90]).unwrap();
+        e.process(&[MidiEvent::note_on(10, 0, 60, 100)], &mut l, &mut r);
+        h.send_midi([0x80, 64, 0]).unwrap();
+        e.process(&[], &mut l, &mut r);
+        let log = log.lock().unwrap();
+        let got: Vec<(u64, [u8; 3])> = log.iter().map(|(t, ev)| (*t, ev.data)).collect();
+        assert_eq!(got, vec![(0, [0x90, 64, 90]), (10, [0x90, 60, 100]), (128, [0x80, 64, 0])]);
     }
 
     #[test]
