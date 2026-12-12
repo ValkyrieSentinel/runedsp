@@ -3,6 +3,8 @@ const engine = @import("engine.zig");
 const Reverb = @import("reverb.zig").StereoReverb;
 
 pub const MAX_VOICES = 8;
+/// Level of each voice going into the mix (about -10 dB).
+const VOICE_GAIN: f32 = 0.3;
 pub const VECTOR_SIZE = engine.VECTOR_SIZE;
 
 pub const PolyEngine = struct {
@@ -154,18 +156,17 @@ pub const PolyEngine = struct {
             }
         }
 
+        // Headroom: one voice now plays at full level (before the oscillator
+        // and shaper fixes it came out ~30 dB quieter), so scale voices down
+        // before they are summed and saturated.
+        // The echo/reverb runs before the master saturation, so its tail is
+        // bounded by the same tanh and the output never passes
+        // +/- master_makeup_gain.
         inline for (0..VECTOR_SIZE) |i| {
-            const driven = mono_sum[i] * self.master_saturation;
-            mono_sum[i] = std.math.tanh(driven) * self.master_makeup_gain;
-        }
-
-        inline for (0..VECTOR_SIZE) |i| {
-            const mono_in = mono_sum[i];
-
-            const stereo_out = self.reverb.process(mono_in, mono_in);
-
-            out_interleaved[i * 2] = stereo_out[0];
-            out_interleaved[i * 2 + 1] = stereo_out[1];
+            const mono_in = mono_sum[i] * VOICE_GAIN;
+            const stereo = self.reverb.process(mono_in, mono_in);
+            out_interleaved[i * 2] = std.math.tanh(stereo[0] * self.master_saturation) * self.master_makeup_gain;
+            out_interleaved[i * 2 + 1] = std.math.tanh(stereo[1] * self.master_saturation) * self.master_makeup_gain;
         }
     }
 
