@@ -309,6 +309,23 @@ impl Graph {
         }
     }
 
+    /// Gives a track a new clip, on the audio thread: the notes the old clip
+    /// left on are released and `clip` gets the old clip back, so it can be
+    /// freed off the audio thread. False if there is no such track.
+    pub(crate) fn swap_clip(&mut self, track: usize, clip: &mut Sequence) -> bool {
+        let Some(t) = self.tracks.get_mut(track) else {
+            return false;
+        };
+        t.sequencer.release_all(0, &mut t.events);
+        t.sequencer.swap_sequence(clip);
+        self.longest_clip = self
+            .tracks
+            .iter()
+            .map(|t| t.sequencer.sequence().length_beats())
+            .fold(0.0, f64::max);
+        true
+    }
+
     /// Events dropped so far because a track's list was full.
     pub fn dropped_events(&self) -> u64 {
         self.tracks.iter().map(|t| t.events.dropped()).sum()
