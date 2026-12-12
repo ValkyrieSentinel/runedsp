@@ -69,8 +69,9 @@ KEYS (JACK mode, type and press Enter):
     reverb             the reverb's settings; reverb decay 3, reverb return -2
   effects (a track is its number, its name or master; slots 1 to 4):
     fx 2               track 2's effects
-    fx 2 add eq        put an EQ in the first free slot
+    fx 2 add eq        put an effect in the first free slot: eq, comp, delay
     fx 2 1 low_gain 3  change a setting of the effect in slot 1
+                       (fx 2 2 sync 1/8. : a delay in step with the song)
     fx 2 1             show that effect's settings
     fx 2 1 bypass      switch slot 1 off and on
     fx 2 1 remove      empty slot 1
@@ -586,6 +587,9 @@ fn fx_command(session: &Session, mixer: &Mixer, args: &[&str]) {
                 println!("{name} fx{}: {}{}", n + 1, k.name(), if s.is_bypassed() { " (bypassed)" } else { "" });
                 for (i, p) in k.params().iter().enumerate() {
                     println!("    {:10} {}{}   {}", p.id, p.format(s.get(i)), p.unit, p.name);
+                }
+                if k == FxKind::Compressor {
+                    println!("    most gain reduction since the last look: {:.1} dB", s.take_reduction());
                 }
             }
         }
