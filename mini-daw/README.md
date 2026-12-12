@@ -10,7 +10,8 @@ What it does:
   parameters are controlled from the DAW: typed commands, MIDI CC, and
   presets you can load and save.
 - **Tracks**: each track has its own instrument (RuneDSP built in, a CLAP
-  plugin or a test tone) and its own looped MIDI clip. A MIDI file opens as
+  plugin or a test tone) and its MIDI clips along the song, each one looping
+  for as long as it is stretched. A MIDI file opens as
   one track per part (per MIDI track, or per channel in a single-track file).
 - **Mixer**: volume, pan, mute and solo on every track, a master fader, and
   peak meters. Changes ramp over a block, so nothing clicks.
@@ -24,16 +25,17 @@ What it does:
   `save-project` writes the current state, `--project` opens it.
 - **Transport and clock**: play, stop, rewind, tempo. The song position is kept
   in beats, so changing the tempo does not make the position jump.
-- **Sequencer**: loops each track's clip against the clock, sample-accurately.
-  Clips of different lengths loop independently.
+- **Sequencer**: plays each track's clips against the clock, sample-accurately,
+  and loops the whole song. A song with one clip per track (as older
+  projects have) loops each clip on its own, as before.
 - **CLAP hosting**: instead of the built-in synth, loads a `.clap` file (any
   CLAP instrument), sends it notes and the transport, and runs it as a graph
   node.
 - **JACK output**: stereo out plus a MIDI input. The keyboard plays the
   selected track live on top of the clips.
-- **Recording**: `rec` records what you play on the keyboard into the
-  selected track's clip, optionally moved to a grid, and saves it as a MIDI
-  file next to the project.
+- **Recording**: `rec` records what you play on the keyboard as a new clip
+  on the selected track, from the bar you started in, optionally moved to a
+  grid, and saves it as a MIDI file next to the project.
 - **Export**: the song, or one track, to WAV (16, 24 or 32-bit float),
   FLAC, MP3 (320 kbit/s, optional build feature) or MIDI (one MIDI track per
   track, with names and tempo). The reverb and delay ring out at the end.
@@ -85,11 +87,30 @@ For export: `--loops N` (passes of the longest clip, default 1), `--bars N`,
 `--gui` opens a small window in place of the typed commands: the transport
 (play, stop, rewind, record, tempo, the grid for recorded notes) and the
 master on top, then the arrange view. Each track has a head on the left with
-its mute, solo, volume, pan and level meter, and a lane on the right where its
-clip loops along the song with its notes drawn in, under a bar ruler; the
-take being recorded shows in red. The reverb return comes last.
+its mute, solo, volume, pan and level meter, and a lane on the right with its
+clips along the song, notes drawn in, under a bar ruler; the take being
+recorded shows in red. The reverb return comes last.
 
-Tab (or the arrange / mixer / synth switch on top) goes from page to page.
+Drag a clip to move it (to another track too), Ctrl+drag to copy it, and drag
+its right edge to make it loop longer or its left edge to cut its start; it
+snaps to the grid (Shift: freely). Del deletes the picked clip, Ctrl+D puts a
+copy after it, right-click offers both. Double-click a clip (or Enter) to edit
+its notes, or an empty part of a lane to make an empty one-bar clip there.
+
+The piano roll shows one clip: keys on the left, bars on top, how hard each
+note is played along the bottom. Click to put a note down (drag to make it
+longer), drag a note to move it, its right end to change its length, Ctrl+drag
+to copy, and right-click or double-click to delete it; right-drag selects a
+box of notes, Shift+click adds one. Drag a stem in the velocity lane to play
+a note softer or harder (all the selected ones, if it is selected). Arrows move
+the selected notes (Shift+Up/Down an octave), Del deletes them, Ctrl+A picks
+all, Ctrl+D repeats them, Ctrl+Z and Ctrl+Y undo and redo. The bar count on
+top sets the clip's length. Every change is heard at once and saved as
+`TRACK-edit1.mid` (then `edit2`, ...) next to the project, so the file the clip
+came from stays as it was; Ctrl+S keeps it in the song.
+
+Tab (or the switch on top) goes from page to page: arrange, piano roll,
+mixer, synth.
 The mixer page has a column
 per track, then the reverb return and the master, each with its four effect
 slots, reverb send, pan, mute, solo, a fader and a meter. Click an empty slot
@@ -148,7 +169,8 @@ already. The default build leaves the window out.
 | M / S | mute / solo the selected track |
 | + / - | zoom the song in / out (Ctrl+wheel zooms around the pointer, Shift+wheel scrolls) |
 | F | follow the playhead or not |
-| Tab | next page: arrange, mixer, synth |
+| Tab | next page: arrange, piano roll (the picked clip), mixer, synth |
+| Del / Ctrl+D / Enter | on the arrange page: delete, copy or edit the picked clip |
 | click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
 | Ctrl+S | save the project (to its file; the first time, asks for a name) |
@@ -183,7 +205,7 @@ While it runs on JACK, type a command and press Enter:
 | `meter` | peak levels since the last look |
 | `save-project song.daw` | save the song with the mixer and every sound |
 | `rec` | record what you play into the selected track (starts playback if stopped) |
-| `rec stop` / `rec stop 1/16` | keep the take as the track's clip / with notes moved to a 1/16 grid (keeps their lengths) |
+| `rec stop` / `rec stop 1/16` | keep the take as a clip on the track / with notes moved to a 1/16 grid (keeps their lengths) |
 | `rec cancel` | drop the take |
 | `export song.wav` | export the song as it is now: `.wav`, `.flac`, `.mp3` or `.mid`; playback goes on |
 | `export bass.mid bass loops 4` | only one track, four passes; also `bars 8`, `bits 16`, `notail` |
@@ -193,12 +215,11 @@ While it runs on JACK, type a command and press Enter:
 | `save my.preset` | save the selected track's sound |
 | `q` | quit |
 
-A take keeps the notes where you played them in the song: the clip runs in
-whole passes of the song's loop (the longest other clip), from the pass the
-take started in, so it loops in step with the other tracks. It is saved as
-`TRACK-take1.mid` (then `take2`, ...) in the project's folder (or the current
-folder for a song that has no project file yet), and the track's `clip` points
-at it, so `save-project` keeps it.
+A take keeps the notes where you played them in the song: it becomes a clip
+of whole bars from the bar the take started in, in place of whatever the track
+had there. It is saved as `TRACK-take1.mid` (then `take2`, ...) in the
+project's folder (or the current folder for a song that has no project file
+yet), and the clip points at it, so `save-project` keeps it.
 
 Connect a MIDI keyboard to `mini-daw:midi_in` in qjackctl to play along.
 Knobs on the keyboard move the synth through MIDI CC: 1 morph, 7 gain,
@@ -238,7 +259,15 @@ fx3.feedback = 0.3            # feedback, mix, pingpong, tone, lowcut
 instrument = plugin
 plugin = /usr/lib/clap/some.clap
 clip = song.mid#2
+
+[track lead]                  # clips along the song instead of one clip:
+item = 0 16 lead.mid          # from beat 0, for 16 beats (it loops inside)
+item = 32 8 from 4 lead.mid   # from beat 32 for 8 beats, from the clip's beat 4
+item = 48 4 none              # an empty clip, to write notes into
 ```
+
+A `clip` line loops its clip for the whole song, the way every older project
+plays; once clips move, a track has `item` lines instead, in beats.
 
 Paths are relative to the project file. `save-project` writes every synth
 parameter that differs from its default, so a saved song sounds the same
@@ -286,6 +315,8 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/gui.rs` | the window (feature `gui`): transport, arrange view, command line |
 | `src/gui/mixer_page.rs` | the window's mixer page and effect settings |
 | `src/gui/synth_page.rs` | the window's synth page |
+| `src/gui/items.rs` | the clips along the arrange page's lanes |
+| `src/gui/roll.rs` | the window's piano roll |
 | `src/main.rs` | command line |
 
 ## Real-time rules
@@ -334,5 +365,5 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
-restart, MIDI output, and in the window moving and editing clips, and a piano roll. A real-time safety layer (guarding the
+restart, MIDI output, and in the window splitting clips and editing controllers. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

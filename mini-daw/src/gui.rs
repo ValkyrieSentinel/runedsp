@@ -1,10 +1,11 @@
-//! The window: transport on top, then one of three pages, and a command line
+//! The window: transport on top, then one of four pages, and a command line
 //! that takes the same commands as the terminal. The arrange page has each
-//! track's head with its strip, and its clip looping along a lane under a bar
-//! ruler; the mixer page has a column per track with its effects, reverb send,
-//! fader and meter; the synth page has the selected track's synth as knobs,
-//! with a keyboard under them. Tab goes from page to page. The file menu
-//! opens the dialogs for opening, saving and exporting.
+//! track's head with its strip, and its clips along a lane under a bar ruler,
+//! to move, copy and stretch; the piano roll edits one clip's notes; the mixer
+//! page has a column per track with its effects, reverb send, fader and meter;
+//! the synth page has the selected track's synth as knobs, with a keyboard
+//! under them. Tab goes from page to page. The file menu opens the dialogs for
+//! opening, saving and exporting.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
 //! engine exactly as the terminal does: faders, mutes and meters through the
@@ -34,8 +35,10 @@ use crate::project::{ClipSpec, Session};
 use crate::sequence::Sequence;
 
 mod dialogs;
+mod items;
 mod keyboard;
 mod mixer_page;
+mod roll;
 mod synth_page;
 use mixer_page::FxTarget;
 
@@ -227,7 +230,15 @@ struct App {
     /// The tempo box is being dragged or typed in: do not overwrite it.
     tempo_editing: bool,
     /// What each track's clip looks like in its lane.
-    clips: Vec<ClipView>,
+    /// The clips along each track as the lanes draw them, and the version
+    /// of the session they were drawn from.
+    items: Vec<Vec<items::ItemView>>,
+    items_version: Option<u64>,
+    /// The clip picked on the arrange page (track, index), and one being dragged.
+    item_sel: Option<(usize, usize)>,
+    item_drag: Option<items::ItemDrag>,
+    /// The clip open in the piano roll.
+    roll: Option<roll::Roll>,
     view: View,
     page: Page,
     /// The effect whose settings the mixer page shows.
@@ -247,6 +258,7 @@ struct App {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Arrange,
+    Roll,
     Mixer,
     Synth,
 }
@@ -275,7 +287,11 @@ impl App {
             grid: 1,
             tempo,
             tempo_editing: false,
-            clips: Vec::new(),
+            items: Vec::new(),
+            items_version: None,
+            item_sel: None,
+            item_drag: None,
+            roll: None,
             view: View { start: 0.0, ppb: 24.0, follow: true },
             page: Page::Arrange,
             fx_open: None,
@@ -294,13 +310,13 @@ impl App {
                 Some(std::path::Path::new(p).file_name().map_or(p.to_string(), |f| f.to_string_lossy().into()))
             })
             .collect();
-        app.sync_clips();
+        app.sync_items();
         for w in std::mem::take(&mut app.session.warnings) {
             app.say(w);
         }
         app.say(
             "Space play/stop, Home rewind, R record, Up/Down pick a track, M mute, S solo, + - zoom, F follow, \
-             Tab next page, / command line, F2 log",
+             Tab next page, / command line, F2 log; double-click a clip for its notes",
         );
         app
     }
@@ -402,6 +418,23 @@ impl App {
         }
         // on the synth page with `keys` on, the letters play notes instead
         self.computer_keys(ctx);
+        match self.page {
+            Page::Roll => self.roll_keys(ctx),
+            Page::Arrange => {
+                if let Some((t, k)) = self.item_sel {
+                    if pressed(Key::Delete, Modifiers::NONE) || pressed(Key::Backspace, Modifiers::NONE) {
+                        self.delete_item(t, k);
+                    }
+                    if pressed(Key::D, Modifiers::COMMAND) {
+                        self.duplicate_item(t, k);
+                    }
+                    if pressed(Key::Enter, Modifiers::NONE) {
+                        self.open_roll(t, k);
+                    }
+                }
+            }
+            _ => {}
+        }
         let none = Modifiers::NONE;
         if pressed(Key::Space, none) {
             self.toggle_play();
@@ -433,11 +466,12 @@ impl App {
             self.focus_line = true;
         }
         if pressed(Key::Tab, none) {
-            self.page = match self.page {
-                Page::Arrange => Page::Mixer,
-                Page::Mixer => Page::Synth,
-                Page::Synth => Page::Arrange,
-            };
+            match self.page {
+                Page::Arrange => self.open_roll_for_selection(),
+                Page::Roll => self.page = Page::Mixer,
+                Page::Mixer => self.page = Page::Synth,
+                Page::Synth => self.page = Page::Arrange,
+            }
         }
         if pressed(Key::F, none) {
             self.view.follow = !self.view.follow;
@@ -561,9 +595,14 @@ impl App {
                 .on_hover_text("Grid for recorded notes");
 
             ui.add_space(10.0);
-            for (page, name) in [(Page::Arrange, "arrange"), (Page::Mixer, "mixer"), (Page::Synth, "synth")] {
+            let pages = [(Page::Arrange, "arrange"), (Page::Roll, "piano roll"), (Page::Mixer, "mixer"), (Page::Synth, "synth")];
+            for (page, name) in pages {
                 if toggle_text(ui, name, self.page == page).on_hover_text("Switch pages (Tab)").clicked() {
-                    self.page = page;
+                    if page == Page::Roll {
+                        self.open_roll_for_selection();
+                    } else {
+                        self.page = page;
+                    }
                 }
             }
 
@@ -582,23 +621,8 @@ impl App {
         });
     }
 
-    /// Reloads the notes of every clip that changed (a recorded take).
-    fn sync_clips(&mut self) {
-        for (i, t) in self.session.tracks.iter().enumerate() {
-            let stale = self.clips.get(i).is_none_or(|c| c.spec != t.spec.clip || c.beats != t.clip_beats);
-            if stale {
-                let view = ClipView::load(&t.spec.clip, t.clip_beats);
-                if i < self.clips.len() {
-                    self.clips[i] = view;
-                } else {
-                    self.clips.push(view);
-                }
-            }
-        }
-    }
-
     /// Track heads on the left, their clips along the song on the right,
-    /// a bar ruler on top. Clips loop, so each one repeats along its lane.
+    /// a bar ruler on top.
     fn arrange(&mut self, ui: &mut egui::Ui) {
         let mixer = self.handle.mixer().clone();
         let status = self.handle.status().clone();
@@ -657,7 +681,11 @@ impl App {
 
         let take = self.studio.recording().zip(self.studio.recording_start());
         let mut clicked = None;
-        let (session, clips, meters, view) = (&self.session, &self.clips, &self.meters, &self.view);
+        let mut lanes: Vec<(usize, Rect)> = Vec::new();
+        let mut actions: Vec<items::ItemAction> = Vec::new();
+        let mut hits = Vec::new();
+        let this = &*self;
+        let (session, meters, view) = (&self.session, &self.meters, &self.view);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, t) in session.tracks.iter().enumerate() {
@@ -681,9 +709,23 @@ impl App {
                     Some((track, start)) if track == i => Some(start),
                     _ => None,
                 };
-                if let Some(clip) = clips.get(i) {
-                    paint_lane(&ui.painter_at(lane), lane, view, clip, colour, rec.map(|s| (s, pos)));
+                let lp = ui.painter_at(lane);
+                paint_lane(&lp, lane, view, None);
+                this.paint_items(&lp, lane, i, colour);
+                if let Some(s) = rec {
+                    paint_lane(&lp, lane, view, Some((s, pos)));
                 }
+                if resp.double_clicked()
+                    && let Some(p) = resp.interact_pointer_pos()
+                    && lane.contains(p)
+                {
+                    actions.push(items::ItemAction::New(i, view.beat(lane.left(), p.x)));
+                }
+                let visible = lane.intersect(ui.clip_rect());
+                if visible.height() > 0.0 {
+                    hits.push((i, this.item_hits(ui, visible, i)));
+                }
+                lanes.push((i, lane));
                 track_head(ui, head, i, t, s, &meters[i], sel, rec.is_some());
             }
 
@@ -711,7 +753,13 @@ impl App {
         });
         if let Some(i) = clicked {
             mixer.select(i);
+            self.item_sel = None;
         }
+        for (track, h) in hits {
+            self.item_input(ui, track, h, ruler.left(), &mut actions);
+        }
+        self.item_drag_update(ui, &lanes, ruler.left());
+        self.item_actions(actions);
 
         // the playhead, over the ruler and every lane
         let x = self.view.x(ruler.left(), pos);
@@ -785,7 +833,13 @@ impl eframe::App for App {
             }
         }
         self.drain_console();
-        self.sync_clips();
+        if self.session.unsent.iter().any(|u| *u) {
+            control::send_song(&mut self.session, &mut self.handle);
+        }
+        self.sync_items();
+        if self.page != Page::Roll {
+            self.roll_away();
+        }
         self.update_meters();
         self.piano_housekeeping(&ctx);
         self.keys(&ctx);
@@ -811,6 +865,9 @@ impl eframe::App for App {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme::BG))
                     .show(ui, |ui| self.arrange(ui));
+            }
+            Page::Roll => {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.roll_page(ui));
             }
             Page::Mixer => self.mixer(ui),
             Page::Synth => {
@@ -910,30 +967,6 @@ fn notes_of(seq: &Sequence) -> Vec<Note> {
     notes
 }
 
-/// A clip as the lanes draw it.
-struct ClipView {
-    spec: ClipSpec,
-    beats: f64,
-    name: String,
-    notes: Vec<Note>,
-    /// The key range shown, at least an octave, centred on the notes.
-    low: f32,
-    high: f32,
-}
-
-impl ClipView {
-    fn load(spec: &ClipSpec, beats: f64) -> Self {
-        let notes = spec.load().map(|s| notes_of(&s)).unwrap_or_default();
-        let lo = notes.iter().map(|n| n.key).min().unwrap_or(60) as f32;
-        let hi = notes.iter().map(|n| n.key).max().unwrap_or(60) as f32;
-        let mid = (lo + hi) / 2.0;
-        let half = ((hi - lo) / 2.0).max(6.0) + 1.0;
-        let text = control::clip_text(spec, beats);
-        let name = text.split(" (").next().unwrap_or(&text).to_string();
-        ClipView { spec: spec.clone(), beats, name, notes, low: mid - half, high: mid + half }
-    }
-}
-
 fn bar_step(ppb: f32) -> f64 {
     // label every bar if a bar is wide enough, else every 2, 4, 8, ... bars
     let mut step = 1.0;
@@ -963,14 +996,21 @@ fn paint_ruler(p: &egui::Painter, ruler: Rect, view: &View) {
     }
 }
 
-/// One lane: the grid, the clip repeated along the song with its notes, and
-/// the take being recorded (`rec`: from, to).
-fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, clip: &ClipView, colour: Color32, rec: Option<(f64, f64)>) {
+/// One lane's grid, or with `rec` (from, to) the take being recorded over it.
+fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, rec: Option<(f64, f64)>) {
     let left = lane.left();
+    if let Some((from, to)) = rec {
+        let r = Rect::from_min_max(
+            pos2(view.x(left, from), lane.top() + 2.0),
+            pos2(view.x(left, to), lane.bottom() - 2.0),
+        );
+        p.rect_filled(r, 2.0, theme::REC.gamma_multiply(0.18));
+        p.rect_stroke(r, 2.0, Stroke::new(1.0, theme::REC.gamma_multiply(0.7)), StrokeKind::Inside);
+        return;
+    }
     let first = view.beat(left, lane.left()).max(0.0);
     let last = view.beat(left, lane.right());
-
-    // grid: bars, and beats when there is room
+    // bars, and beats when there is room
     let step = bar_step(view.ppb) * 4.0;
     let mut b = (first / step).floor() * step;
     while b <= last {
@@ -983,62 +1023,6 @@ fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, clip: &ClipView, colou
             }
         }
         b += step;
-    }
-
-    if clip.beats > 0.0 && !matches!(clip.spec, ClipSpec::None) {
-        let len = clip.beats;
-        let k0 = (first / len).floor().max(0.0) as u64;
-        let k1 = (last / len).ceil().max(0.0) as u64;
-        for k in k0..k1.min(k0 + 4000) {
-            let start = k as f64 * len;
-            let x0 = view.x(left, start);
-            let x1 = view.x(left, start + len);
-            let block = Rect::from_min_max(pos2(x0 + 1.0, lane.top() + 3.0), pos2(x1 - 1.0, lane.bottom() - 3.0));
-            if block.width() < 1.0 {
-                p.rect_filled(block.expand2(vec2(0.5, 0.0)), 0.0, colour.gamma_multiply(0.3));
-                continue;
-            }
-            p.rect_filled(block, 2.0, colour.gamma_multiply(if k == 0 { 0.2 } else { 0.13 }));
-            p.rect_stroke(block, 2.0, Stroke::new(1.0, colour.gamma_multiply(0.45)), StrokeKind::Inside);
-            let show_name = block.width() > 46.0;
-            if show_name {
-                let galley = p.layout_no_wrap(clip.name.clone(), FontId::proportional(10.0), theme::TEXT);
-                p.with_clip_rect(block.intersect(lane)).galley(block.min + vec2(4.0, 1.0), galley, theme::TEXT);
-            }
-            let area = Rect::from_min_max(
-                pos2(block.left(), block.top() + if show_name { 13.0 } else { 3.0 }),
-                pos2(block.right(), block.bottom() - 3.0),
-            );
-            let range = (clip.high - clip.low).max(1.0);
-            let h = (area.height() / range).clamp(1.5, 4.0);
-            for n in &clip.notes {
-                let nx0 = view.x(left, start + n.start);
-                if nx0 > lane.right() {
-                    break;
-                }
-                let nx1 = view.x(left, start + n.end).max(nx0 + 1.5);
-                if nx1 < lane.left() {
-                    continue;
-                }
-                let t = (n.key as f32 - clip.low) / range;
-                let y = area.bottom() - t * (area.height() - h) - h;
-                let shade = 0.55 + 0.45 * n.velocity as f32 / 127.0;
-                p.rect_filled(
-                    Rect::from_min_max(pos2(nx0, y), pos2(nx1.min(block.right()), y + h)),
-                    0.5,
-                    colour.gamma_multiply(shade),
-                );
-            }
-        }
-    }
-
-    if let Some((from, to)) = rec {
-        let r = Rect::from_min_max(
-            pos2(view.x(left, from), lane.top() + 2.0),
-            pos2(view.x(left, to), lane.bottom() - 2.0),
-        );
-        p.rect_filled(r, 2.0, theme::REC.gamma_multiply(0.18));
-        p.rect_stroke(r, 2.0, Stroke::new(1.0, theme::REC.gamma_multiply(0.7)), StrokeKind::Inside);
     }
 }
 
