@@ -1,9 +1,9 @@
-//! The window: transport on top, then one of two pages, and a command line
+//! The window: transport on top, then one of three pages, and a command line
 //! that takes the same commands as the terminal. The arrange page has each
 //! track's head with its strip, and its clip looping along a lane under a bar
 //! ruler; the mixer page has a column per track with its effects, reverb send,
-//! fader and meter; the synth page has the selected track's synth as knobs.
-//! Tab goes from page to page.
+//! fader and meter; the synth page has the selected track's synth as knobs,
+//! with a keyboard under them. Tab goes from page to page.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
 //! engine exactly as the terminal does: faders, mutes and meters through the
@@ -32,6 +32,7 @@ use crate::mixer::{MAX_VOLUME_DB, Strip, gain_to_db};
 use crate::project::{ClipSpec, Session};
 use crate::sequence::Sequence;
 
+mod keyboard;
 mod mixer_page;
 mod synth_page;
 use mixer_page::FxTarget;
@@ -229,6 +230,8 @@ struct App {
     presets: Vec<Option<String>>,
     /// The file the synth page opens and saves presets with.
     preset_file: String,
+    /// The keyboard under the synth page.
+    piano: keyboard::Piano,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -239,6 +242,8 @@ enum Page {
 }
 
 const LOG_LINES: usize = 300;
+/// The keyboard strip under the synth page.
+const KEYBOARD_H: f32 = 96.0;
 
 impl App {
     fn new(p: Parts) -> Self {
@@ -266,6 +271,7 @@ impl App {
             fx_open: None,
             presets: Vec::new(),
             preset_file: String::new(),
+            piano: keyboard::Piano::default(),
         };
         app.presets = app
             .session
@@ -375,6 +381,8 @@ impl App {
         if typing {
             return;
         }
+        // on the synth page with `keys` on, the letters play notes instead
+        self.computer_keys(ctx);
         let none = Modifiers::NONE;
         if pressed(Key::Space, none) {
             self.toggle_play();
@@ -736,6 +744,7 @@ impl eframe::App for App {
         self.drain_console();
         self.sync_clips();
         self.update_meters();
+        self.piano_housekeeping(&ctx);
         self.keys(&ctx);
 
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 4));
@@ -747,6 +756,12 @@ impl eframe::App for App {
                 .default_size(140.0)
                 .frame(bar(theme::BG))
                 .show(ui, |ui| self.log_panel(ui));
+        }
+        if self.page == Page::Synth {
+            egui::Panel::bottom("piano")
+                .exact_size(KEYBOARD_H)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 6)))
+                .show(ui, |ui| self.piano(ui));
         }
         match self.page {
             Page::Arrange => {
