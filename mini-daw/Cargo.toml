@@ -18,5 +18,7 @@ rtrb = "0.4"
 [features]
 # JACK output. Needs the JACK development files (pkg-config jack) to build.
 # Without it only offline rendering (--render) is available.
-default = ["jack"]
+default = ["jack", "builtin-synth"]
 jack = ["dep:jack", "dep:ctrlc"]
+# RuneDSP built into the DAW. Compiles ../zig_dsp with `zig` (on PATH, or ZIG=...).
+builtin-synth = []
