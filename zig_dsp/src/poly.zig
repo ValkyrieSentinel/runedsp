@@ -103,28 +103,32 @@ pub const PolyEngine = struct {
                 slot.active = true;
                 slot.age = self.age_counter;
                 self.age_counter += 1;
-                slot.voice.setFrequency(midiToFreq(note));
-                slot.voice.noteOn(velocity);
+                slot.voice.startNote(midiToFreq(note), velocity);
                 return;
             }
         }
 
-        var oldest_idx: usize = 0;
-        var oldest_age = self.voices[0].age;
+        // All voices busy: take the oldest one that is already fading out
+        // (released), and only if none is, the oldest held note. The stolen
+        // voice fades out over a few ms before the new note starts.
+        var best_idx: usize = 0;
+        var best_released = false;
+        var best_age: u64 = std.math.maxInt(u64);
         for (&self.voices, 0..) |*slot, i| {
-            if (slot.age < oldest_age) {
-                oldest_age = slot.age;
-                oldest_idx = i;
+            const released = slot.voice.env.state == .release;
+            if ((released and !best_released) or (released == best_released and slot.age < best_age)) {
+                best_idx = i;
+                best_released = released;
+                best_age = slot.age;
             }
         }
 
-        const steal_slot = &self.voices[oldest_idx];
+        const steal_slot = &self.voices[best_idx];
         steal_slot.note = note;
         steal_slot.active = true;
         steal_slot.age = self.age_counter;
         self.age_counter += 1;
-        steal_slot.voice.setFrequency(midiToFreq(note));
-        steal_slot.voice.noteOn(velocity);
+        steal_slot.voice.startNote(midiToFreq(note), velocity);
     }
 
     pub fn noteOff(self: *PolyEngine, note: u8) void {
@@ -175,3 +179,47 @@ pub const PolyEngine = struct {
         return 440.0 * std.math.exp2((midi_float - 69.0) / 12.0);
     }
 };
+
+const testing = std.testing;
+
+fn maxJump(buf: []const f32, prev: *f32) f32 {
+    var m: f32 = 0.0;
+    var i: usize = 0;
+    while (i < buf.len) : (i += 2) {
+        m = @max(m, @abs(buf[i] - prev.*));
+        prev.* = buf[i];
+    }
+    return m;
+}
+
+test "a 9th note and fast repeats do not cut a voice off mid-wave" {
+    const synth = try testing.allocator.create(PolyEngine);
+    defer testing.allocator.destroy(synth);
+    synth.initInto(48000.0);
+    synth.setReverbMix(0.0);
+    synth.setCutoff(400.0);
+    for (&synth.voices) |*slot| {
+        slot.voice.env.setSustain(1.0);
+        slot.voice.env.setRelease(2.0);
+    }
+    var buf: [VECTOR_SIZE * 2]f32 = undefined;
+    var prev: f32 = 0.0;
+    // Low notes through a 400 Hz filter: a smooth wave, so any big step
+    // between two samples can only come from a voice being cut.
+    for (0..8) |k| synth.noteOn(@intCast(36 + k), 1.0);
+    var steady: f32 = 0.0;
+    for (0..1200) |_| {
+        synth.processBlock(&buf);
+        steady = @max(steady, maxJump(&buf, &prev));
+    }
+    var after: f32 = 0.0;
+    for (0..12) |k| {
+        synth.noteOn(@intCast(48 + k), 1.0); // steals
+        synth.noteOn(@intCast(36 + (k % 8)), 1.0); // retrigger
+        for (0..60) |_| {
+            synth.processBlock(&buf);
+            after = @max(after, maxJump(&buf, &prev));
+        }
+    }
+    try testing.expect(after < steady * 1.5 + 0.01);
+}

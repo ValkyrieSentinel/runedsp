@@ -82,10 +82,19 @@ fn log_rust(msg: &str) {
     }
 }
 
+/// The Zig engine renders in vectors of this many frames.
+const VECTOR: usize = 8;
+
 struct RuneDsp {
     params: Arc<RuneParams>,
     synth_handle: *mut c_void,
     sample_rate: f32,
+    /// One rendered vector, interleaved, and how much of it is still unread.
+    /// Hosts may hand us blocks of any length (nih_plug also splits blocks at
+    /// every automation point); the unread rest carries over to the next
+    /// block, so no audio is lost when a block is not a multiple of 8.
+    vector: [f32; VECTOR * 2],
+    vector_pos: usize,
 }
 
 unsafe impl Send for RuneDsp {}
@@ -147,7 +156,9 @@ struct RuneParams {
 impl Default for RuneParams {
     fn default() -> Self {
         Self {
-            gain: FloatParam::new("Master Gain", -6.0, FloatRange::Linear { min: -60.0, max: 0.0 }).with_unit(" dB"),
+            gain: FloatParam::new("Master Gain", -6.0, FloatRange::Linear { min: -60.0, max: 0.0 })
+                .with_unit(" dB")
+                .with_smoother(SmoothingStyle::Linear(20.0)),
             cutoff: FloatParam::new("Filter Cutoff", 1500.0, FloatRange::Skewed { min: 20.0, max: 20000.0, factor: 0.25 }).with_unit(" Hz"),
             resonance: FloatParam::new("Filter Resonance", 1.0, FloatRange::Linear { min: 0.1, max: 14.9 }),
             filter_drive: FloatParam::new("Filter Drive", 1.0, FloatRange::Linear { min: 1.0, max: 10.0 }),
@@ -195,6 +206,8 @@ impl Default for RuneDsp {
             params: Arc::new(RuneParams::default()),
             synth_handle: ptr::null_mut(),
             sample_rate: 44100.0,
+            vector: [0.0; VECTOR * 2],
+            vector_pos: VECTOR,
         }
     }
 }
@@ -237,7 +250,14 @@ impl Plugin for RuneDsp {
         }
         
         log_rust(&format!("2. runedsp_init повернув: {:?}", self.synth_handle));
+        self.vector_pos = VECTOR;
         !self.synth_handle.is_null()
+    }
+
+    fn reset(&mut self) {
+        // Drop the unread rest of the last vector (it belongs to audio before
+        // the reset).
+        self.vector_pos = VECTOR;
     }
 
     fn process(
@@ -305,66 +325,67 @@ impl Plugin for RuneDsp {
             runedsp_set_reverb_damp(handle, p.reverb_damp.value());
         }
 
-        
-        while let Some(event) = context.next_event() {
-            match event {
-                NoteEvent::NoteOn { note, velocity, .. } => {
-                    if velocity > 0.0 {
-                        unsafe { runedsp_note_on(handle, note, velocity); }
-                    } else {
-                        unsafe { runedsp_note_off(handle, note); }
+        let num_frames = buffer.samples();
+        let out_channels = buffer.as_slice();
+        let mut next_event = context.next_event();
+
+        for i in 0..num_frames {
+            if self.vector_pos == VECTOR {
+                // Notes are applied at the start of the 8-frame vector they
+                // fall in (up to 7 samples late), not all at block start.
+                while let Some(event) = next_event {
+                    if event.timing() as usize > i {
+                        break;
                     }
+                    handle_note(handle, event);
+                    next_event = context.next_event();
                 }
-                NoteEvent::NoteOff { note, .. } => {
-                    unsafe { runedsp_note_off(handle, note); }
+                unsafe {
+                    runedsp_process(handle, self.vector.as_mut_ptr(), VECTOR * 2);
                 }
-                _ => {}
+                self.vector_pos = 0;
+            }
+
+            // Smoothed per sample, so turning Master Gain doesn't zipper.
+            let gain = util::db_to_gain(p.gain.smoothed.next());
+            let l_sample = self.vector[self.vector_pos * 2] * gain;
+            let r_sample = self.vector[self.vector_pos * 2 + 1] * gain;
+            self.vector_pos += 1;
+
+            if out_channels.len() >= 2 {
+                out_channels[0][i] = l_sample;
+                out_channels[1][i] = r_sample;
+            } else if out_channels.len() == 1 {
+                out_channels[0][i] = (l_sample + r_sample) * 0.5;
             }
         }
 
-        
-        let num_frames = buffer.samples();
-        let out_channels = buffer.as_slice();
-        let gain = util::db_to_gain(p.gain.value());
-        
-       
-        let mut interleaved_buf: [f32; 16] = [0.0; 16];
-        let mut processed = 0;
-        
-        while processed < num_frames {
-            let frames_to_process = std::cmp::min(8, num_frames - processed);
-            let floats_to_process = frames_to_process * 2;
-            
-            unsafe {
-                runedsp_process(handle, interleaved_buf.as_mut_ptr(), floats_to_process);
-            }
-            
-            
-            if out_channels.len() >= 2 {
-                for i in 0..frames_to_process {
-                    let out_idx = processed + i;
-                    let l_sample = interleaved_buf[i * 2];
-                    let r_sample = interleaved_buf[i * 2 + 1];
-                    
-                    out_channels[0][out_idx] = l_sample * gain;
-                    out_channels[1][out_idx] = r_sample * gain;
-                }
-            } else if out_channels.len() == 1 {
-                for i in 0..frames_to_process {
-                    let out_idx = processed + i;
-                    let l_sample = interleaved_buf[i * 2];
-                    let r_sample = interleaved_buf[i * 2 + 1];
-                    out_channels[0][out_idx] = (l_sample + r_sample) * 0.5 * gain;
-                }
-            }
-            
-            processed += frames_to_process;
+        // Anything left (timed past the end of the block) still takes effect.
+        while let Some(event) = next_event {
+            handle_note(handle, event);
+            next_event = context.next_event();
         }
 
         ProcessStatus::KeepAlive
     }
 }
 
+
+fn handle_note(handle: *mut c_void, event: NoteEvent<()>) {
+    match event {
+        NoteEvent::NoteOn { note, velocity, .. } => {
+            if velocity > 0.0 {
+                unsafe { runedsp_note_on(handle, note, velocity); }
+            } else {
+                unsafe { runedsp_note_off(handle, note); }
+            }
+        }
+        NoteEvent::NoteOff { note, .. } => {
+            unsafe { runedsp_note_off(handle, note); }
+        }
+        _ => {}
+    }
+}
 
 impl ClapPlugin for RuneDsp {
     const CLAP_ID: &'static str = "com.valkyriesentinel.runedsp";

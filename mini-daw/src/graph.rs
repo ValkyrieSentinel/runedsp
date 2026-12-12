@@ -103,6 +103,7 @@ pub struct Graph {
     master_volume_db: f32,
     mixer: Option<Arc<Mixer>>,
     master_ramp: Ramp,
+    limiter: Limiter,
     /// The track live MIDI went to last block.
     live_track: usize,
     max_frames: usize,
@@ -117,6 +118,7 @@ impl Graph {
             master_volume_db: 0.0,
             mixer: None,
             master_ramp: Ramp::default(),
+            limiter: Limiter::default(),
             live_track: 0,
             max_frames: max_frames.max(1),
             longest_clip: 4.0,
@@ -297,14 +299,66 @@ impl Graph {
             None => ((1.0, 1.0), None),
         };
         let (pl, pr) = self.master_ramp.apply(target, master_l, master_r);
+        // Meters show the level going into the limiter, so a hot mix still
+        // shows as hot.
         if let Some(m) = master {
             m.note_peaks(pl, pr);
         }
+        self.limiter.process(info.sample_rate, master_l, master_r);
     }
 
     pub(crate) fn shutdown(&mut self) {
         for t in &mut self.tracks {
             t.node.shutdown();
+        }
+    }
+}
+
+/// Peak ceiling of the master output, about -0.3 dBFS.
+pub const LIMITER_CEILING: f32 = 0.966;
+
+/// Safety limiter on the master bus. The master fader goes up to +6 dB and
+/// the tracks sum, so without it the output could pass 0 dBFS and clip hard
+/// in the sound card. Stereo-linked, instant attack (no sample ever passes
+/// the ceiling) and a smooth release, so in normal use it does nothing.
+#[derive(Clone, Copy)]
+struct Limiter {
+    gain: f32,
+    release_coeff: f32,
+    rate: f64,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { gain: 1.0, release_coeff: 0.0, rate: 0.0 }
+    }
+}
+
+impl Limiter {
+    fn process(&mut self, sample_rate: f64, l: &mut [f32], r: &mut [f32]) {
+        if sample_rate != self.rate {
+            self.rate = sample_rate;
+            // ~150 ms back to unity gain
+            self.release_coeff = 1.0 - (-1.0 / (0.15 * sample_rate as f32)).exp();
+        }
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            let peak = a.abs().max(b.abs());
+            self.gain += (1.0 - self.gain) * self.release_coeff;
+            if peak * self.gain > LIMITER_CEILING {
+                self.gain = LIMITER_CEILING / peak;
+            }
+            // NaN or inf would stick in `gain`; silence the sample instead.
+            if !self.gain.is_finite() {
+                self.gain = 1.0;
+            }
+            *a *= self.gain;
+            *b *= self.gain;
+            if !a.is_finite() {
+                *a = 0.0;
+            }
+            if !b.is_finite() {
+                *b = 0.0;
+            }
         }
     }
 }
@@ -558,5 +612,24 @@ mod tests {
         );
         // 50 ms release at 48 kHz = 2400 samples, then silence
         assert!(l[3000..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn master_limiter_keeps_the_output_below_0_dbfs() {
+        // Two loud tracks, master fader at +6 dB: far over 0 dBFS unlimited.
+        let (mut g, m) = graph(&[0.9, 0.9]);
+        m.master().set_volume_db(6.0);
+        let mut l = vec![0.0; 64];
+        let mut r = vec![0.0; 64];
+        for _ in 0..200 {
+            g.process(&info(64), &mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.abs() <= LIMITER_CEILING + 1e-6));
+        }
+        // and it still passes a quiet signal untouched once it recovers
+        let (mut g, _m) = graph(&[0.1]);
+        for _ in 0..10 {
+            g.process(&info(64), &mut l, &mut r);
+        }
+        assert!(l.iter().all(|&x| (x - 0.1).abs() < 1e-3), "{:?}", &l[..4]);
     }
 }

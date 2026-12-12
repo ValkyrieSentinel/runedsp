@@ -79,6 +79,10 @@ pub const AdsrEnvelope = struct {
     stage_progress: f32,
     hold_counter: f32,
     release_start_level: f32,
+    /// Level the attack rises from. A retrigger, a stolen voice or an Env
+    /// Loop cycle starts the attack where the level already is, so nothing
+    /// jumps (a jump to 0 is heard as a click).
+    attack_start_level: f32,
 
     pub fn init(sample_rate: f32) AdsrEnvelope {
         return AdsrEnvelope{
@@ -109,6 +113,7 @@ pub const AdsrEnvelope = struct {
             .stage_progress = 0.0,
             .hold_counter = 0.0,
             .release_start_level = 0.0,
+            .attack_start_level = 0.0,
         };
     }
 
@@ -175,18 +180,33 @@ pub const AdsrEnvelope = struct {
     pub fn triggerOn(self: *AdsrEnvelope, velocity: f32) void {
         self.velocity = std.math.clamp(velocity, 0.0, 1.0);
 
-        if (self.retrigger_mode == .restart) {
-            self.stage_progress = 0.0;
-            self.current_level = 0.0;
-        }
+        // Legato: a new note while this one still sounds keeps the envelope
+        // where it is (no new attack).
+        if (self.retrigger_mode == .legato and self.state != .idle and self.state != .release) return;
 
+        // Every mode starts the new attack from the current level. "restart"
+        // used to drop the level to 0 in one sample, which clicked on every
+        // fast repeat of a note that was still sounding.
+        self.attack_start_level = self.current_level;
+        self.stage_progress = 0.0;
+        self.hold_counter = 0.0;
         self.state = .attack;
     }
 
+    /// Silences the envelope at once. Only for a voice whose output is
+    /// already faded out (voice stealing), never on an audible voice.
+    pub fn reset(self: *AdsrEnvelope) void {
+        self.state = .idle;
+        self.current_level = 0.0;
+        self.stage_progress = 0.0;
+        self.hold_counter = 0.0;
+        self.attack_start_level = 0.0;
+    }
+
     pub fn triggerOff(self: *AdsrEnvelope) void {
-        if (self.loop_mode != .off) {
-            self.loop_mode = .off;
-        }
+        // The loop setting stays as it is: the release stage never loops, and
+        // clearing it here switched Env Loop off for good after the first
+        // note-off.
 
         // Fade out from wherever the level is now (attack, decay or sustain).
         self.release_start_level = self.current_level;
@@ -216,11 +236,7 @@ pub const AdsrEnvelope = struct {
                 self.stage_progress += 1.0 / samples_in_stage;
 
                 const curved_progress = self.attack_shape.apply(self.stage_progress);
-
-                const start_level = if (self.retrigger_mode == .retrigger and self.stage_progress < 0.01)
-                    self.current_level
-                else
-                    0.0;
+                const start_level = self.attack_start_level;
 
                 self.current_level = start_level + (1.0 - start_level) * curved_progress;
 
@@ -267,11 +283,14 @@ pub const AdsrEnvelope = struct {
             .sustain => {
                 self.current_level = sustain_level_mod;
 
-                if (self.loop_mode == .attack_decay) {
+                // Each loop cycle rises again from the sustain level (it used
+                // to restart from 0, a click on every cycle). "full" goes
+                // through attack too, then hold if set, instead of jumping
+                // straight to the hold level.
+                if (self.loop_mode != .off) {
+                    self.attack_start_level = self.current_level;
                     self.state = .attack;
                     self.stage_progress = 0.0;
-                } else if (self.loop_mode == .full and self.hold_time > 0.0) {
-                    self.state = .hold;
                     self.hold_counter = 0.0;
                 }
             },
@@ -355,4 +374,50 @@ test "release from the middle of the attack starts where the level is" {
     env.triggerOff();
     const next = env.process();
     try testing.expect(@abs(next - level) < 0.01);
+}
+
+fn maxStep(env: *AdsrEnvelope, n: usize, prev: *f32) f32 {
+    var m: f32 = 0.0;
+    for (0..n) |_| {
+        const v = env.process();
+        m = @max(m, @abs(v - prev.*));
+        prev.* = v;
+    }
+    return m;
+}
+
+test "retrigger of a sounding note starts from the current level" {
+    var env = AdsrEnvelope.init(48000.0);
+    env.setAttack(0.01);
+    env.setDecay(0.1);
+    env.setSustain(0.6);
+    var prev: f32 = 0.0;
+    var m = maxStep(&env, 0, &prev);
+    env.triggerOn(1.0);
+    m = @max(m, maxStep(&env, 4800, &prev));
+    // fast repeats, in sustain and in the middle of the release
+    env.triggerOn(1.0);
+    m = @max(m, maxStep(&env, 2400, &prev));
+    env.triggerOff();
+    m = @max(m, maxStep(&env, 200, &prev));
+    env.triggerOn(1.0);
+    m = @max(m, maxStep(&env, 2400, &prev));
+    try testing.expect(m < 0.02);
+}
+
+test "env loop cycles without a jump and survives note-off" {
+    var env = AdsrEnvelope.init(48000.0);
+    env.setAttack(0.01);
+    env.setDecay(0.05);
+    env.setSustain(0.3);
+    env.setRelease(0.05);
+    env.setLoopMode(.attack_decay);
+    var prev: f32 = 0.0;
+    env.triggerOn(1.0);
+    const m = maxStep(&env, 48000, &prev);
+    try testing.expect(m < 0.02);
+    env.triggerOff();
+    _ = maxStep(&env, 4800, &prev);
+    try testing.expect(env.isIdle());
+    try testing.expect(env.loop_mode == .attack_decay);
 }

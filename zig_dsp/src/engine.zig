@@ -10,6 +10,11 @@ const sub = @import("sub.zig");
 pub const VECTOR_SIZE = wavetable.VECTOR_SIZE;
 pub const FloatVec = wavetable.FloatVec;
 
+/// Knob changes glide over about this long instead of jumping (zipper noise).
+const SMOOTH_SECONDS: f32 = 0.015;
+/// A stolen voice fades out over this long before it starts the new note.
+const STEAL_FADE_SECONDS: f32 = 0.003;
+
 pub const FilterType = enum {
     svf,
     ladder,
@@ -30,6 +35,23 @@ pub const Voice = struct {
     base_morph: f32,
     lfo_morph_amount: f32,
 
+    // Smoothed values that follow the knobs (cutoff per sample, morph and
+    // shaper drive per 8-sample vector).
+    cutoff_now: f32,
+    morph_now: f32,
+    drive_target: f32,
+    drive_now: f32,
+    smooth_sample: f32,
+    smooth_vector: f32,
+
+    // Voice stealing: the old note fades out, then the new one starts.
+    steal_pending: bool,
+    steal_gain: f32,
+    steal_step: f32,
+    steal_freq: f32,
+    steal_velocity: f32,
+    steal_note_off: bool,
+
     pub fn initInto(self: *Voice, sample_rate: f32) void {
         self.osc.initInto(55.0, sample_rate);
         self.flt = filter.SvfFilter.init(sample_rate);
@@ -44,6 +66,29 @@ pub const Voice = struct {
         self.env_amount = 0.0;
         self.base_morph = 0.0;
         self.lfo_morph_amount = 0.5;
+
+        self.cutoff_now = self.base_cutoff;
+        self.morph_now = 0.0;
+        self.drive_target = self.dst.drive;
+        self.drive_now = self.dst.drive;
+        self.smooth_sample = 1.0 - @exp(-1.0 / (SMOOTH_SECONDS * sample_rate));
+        self.smooth_vector = 1.0 - @exp(-@as(f32, VECTOR_SIZE) / (SMOOTH_SECONDS * sample_rate));
+
+        self.steal_pending = false;
+        self.steal_gain = 1.0;
+        self.steal_step = 1.0 / (STEAL_FADE_SECONDS * sample_rate);
+        self.steal_freq = 0.0;
+        self.steal_velocity = 0.0;
+        self.steal_note_off = false;
+    }
+
+    /// A silent voice takes new knob values at once; a sounding one glides.
+    fn snapSmoothing(self: *Voice) void {
+        self.cutoff_now = self.base_cutoff;
+        self.morph_now = self.base_morph;
+        self.osc.setMorphPosition(self.morph_now);
+        self.drive_now = self.drive_target;
+        self.dst.setDrive(self.drive_now);
     }
 
     pub fn setFrequency(self: *Voice, freq: f32) void {
@@ -51,10 +96,15 @@ pub const Voice = struct {
     }
     pub fn setMorph(self: *Voice, pos: f32) void {
         self.base_morph = std.math.clamp(pos, 0.0, 15.0);
-        self.osc.setMorphPosition(self.base_morph);
+        if (self.isIdle()) {
+            self.morph_now = self.base_morph;
+            self.osc.setMorphPosition(self.morph_now);
+        }
     }
     pub fn setCutoff(self: *Voice, cutoff: f32) void {
+        if (!std.math.isFinite(cutoff)) return;
         self.base_cutoff = cutoff;
+        if (self.isIdle()) self.cutoff_now = cutoff;
     }
     pub fn setResonance(self: *Voice, res: f32) void {
         self.flt.setResonance(res);
@@ -85,7 +135,12 @@ pub const Voice = struct {
         self.ladder_flt.setDrive(drive);
     }
     pub fn setShaperDrive(self: *Voice, drive: f32) void {
-        self.dst.setDrive(drive);
+        if (!std.math.isFinite(drive)) return;
+        self.drive_target = std.math.clamp(drive, 1.0, 20.0);
+        if (self.isIdle()) {
+            self.drive_now = self.drive_target;
+            self.dst.setDrive(self.drive_now);
+        }
     }
     pub fn setShaperAsymmetry(self: *Voice, asym: f32) void {
         self.dst.setAsymmetry(asym);
@@ -120,16 +175,63 @@ pub const Voice = struct {
     }
 
     pub fn noteOn(self: *Voice, velocity: f32) void {
+        if (self.steal_pending) {
+            // Same note again while the stolen voice is still fading.
+            self.steal_velocity = velocity;
+            self.steal_note_off = false;
+            return;
+        }
+        // Restart the LFO and the sub oscillator only from silence: resetting
+        // the sub's phase on a sounding voice was a jump in the waveform.
+        if (self.env.isIdle()) {
+            self.synth_lfo.reset();
+            self.sub_osc.reset();
+            self.snapSmoothing();
+        }
         self.env.triggerOn(velocity);
-        self.synth_lfo.reset();
-        self.sub_osc.reset();
+    }
+
+    /// Starts a new note on this voice. A voice that is still sounding fades
+    /// out over a few milliseconds first, so a 9th note or a fast run never
+    /// cuts the old note off mid-wave.
+    pub fn startNote(self: *Voice, freq: f32, velocity: f32) void {
+        if (self.isIdle()) {
+            self.setFrequency(freq);
+            self.noteOn(velocity);
+            return;
+        }
+        self.steal_pending = true;
+        self.steal_freq = freq;
+        self.steal_velocity = velocity;
+        self.steal_note_off = false;
     }
 
     pub fn noteOff(self: *Voice) void {
+        if (self.steal_pending) {
+            self.steal_note_off = true;
+            return;
+        }
         self.env.triggerOff();
     }
 
+    fn finishSteal(self: *Voice) void {
+        self.steal_pending = false;
+        self.steal_gain = 1.0;
+        // The output is already silent here, so a hard reset is inaudible.
+        self.env.reset();
+        self.setFrequency(self.steal_freq);
+        self.noteOn(self.steal_velocity);
+        if (self.steal_note_off) self.env.triggerOff();
+        self.steal_note_off = false;
+    }
+
     pub fn processBlock(self: *Voice, out_buffer: []f32) void {
+        // Glide morph and shaper drive towards the knobs, once per vector.
+        self.morph_now += (self.base_morph - self.morph_now) * self.smooth_vector;
+        self.osc.setMorphPosition(self.morph_now);
+        self.drive_now += (self.drive_target - self.drive_now) * self.smooth_vector;
+        self.dst.setDrive(self.drive_now);
+
         var osc_out_arr: [VECTOR_SIZE]f32 = undefined;
         self.osc.process_block(&osc_out_arr);
         const raw_vector = @as(FloatVec, osc_out_arr);
@@ -144,7 +246,8 @@ pub const Voice = struct {
 
         var filtered_arr: [VECTOR_SIZE]f32 = undefined;
         inline for (0..VECTOR_SIZE) |i| {
-            const modulated_cutoff = std.math.clamp(self.base_cutoff + (env_vec[i] * self.env_amount), 20.0, 20000.0);
+            self.cutoff_now += (self.base_cutoff - self.cutoff_now) * self.smooth_sample;
+            const modulated_cutoff = std.math.clamp(self.cutoff_now + (env_vec[i] * self.env_amount), 20.0, 20000.0);
 
             const sub_sample = self.sub_osc.process(self.osc.phase_step[i]);
             const mixed_sample = raw_vector[i] + sub_sample;
@@ -171,9 +274,43 @@ pub const Voice = struct {
         inline for (0..VECTOR_SIZE) |i| {
             out_buffer[i] = final_vector[i];
         }
+
+        if (self.steal_pending) {
+            for (0..VECTOR_SIZE) |i| {
+                self.steal_gain = @max(self.steal_gain - self.steal_step, 0.0);
+                out_buffer[i] *= self.steal_gain;
+            }
+            if (self.steal_gain <= 0.0) self.finishSteal();
+        }
     }
 
     pub fn isIdle(self: *Voice) bool {
-        return self.env.state == .idle;
+        return self.env.state == .idle and !self.steal_pending;
     }
 };
+
+test "knob changes glide on a sounding voice and jump on a silent one" {
+    const v = try std.testing.allocator.create(Voice);
+    defer std.testing.allocator.destroy(v);
+    v.initInto(48000.0);
+    var buf: [VECTOR_SIZE]f32 = undefined;
+
+    // silent voice: takes the value at once
+    v.setCutoff(800.0);
+    v.setMorph(4.0);
+    try std.testing.expectEqual(@as(f32, 800.0), v.cutoff_now);
+    try std.testing.expectEqual(@as(f32, 4.0), v.morph_now);
+
+    v.setFrequency(110.0);
+    v.noteOn(1.0);
+    for (0..10) |_| v.processBlock(&buf);
+    v.setCutoff(8000.0);
+    v.setMorph(12.0);
+    v.processBlock(&buf);
+    // one vector later: moved, but only a little
+    try std.testing.expect(v.cutoff_now > 800.0 and v.cutoff_now < 2000.0);
+    try std.testing.expect(v.morph_now > 4.0 and v.morph_now < 6.0);
+    for (0..1200) |_| v.processBlock(&buf); // 200 ms
+    try std.testing.expect(@abs(v.cutoff_now - 8000.0) < 10.0);
+    try std.testing.expect(@abs(v.morph_now - 12.0) < 0.01);
+}
