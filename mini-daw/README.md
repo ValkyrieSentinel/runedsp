@@ -89,13 +89,22 @@ its mute, solo, volume, pan and level meter, and a lane on the right where its
 clip loops along the song with its notes drawn in, under a bar ruler; the
 take being recorded shows in red. The reverb return comes last.
 
-Tab (or the arrange / mixer switch on top) shows the mixer instead: a column
+Tab (or the arrange / mixer / synth switch on top) goes from page to page.
+The mixer page has a column
 per track, then the reverb return and the master, each with its four effect
 slots, reverb send, pan, mute, solo, a fader and a meter. Click an empty slot
 to add an EQ, compressor or delay; click a full one to set it up in the panel
 on the right (double-click a value for its default), right-click it to bypass
 or remove it. The reverb return's slot opens the shared reverb's settings. A
-thin yellow line under a compressor shows how much it is turning down. The command line at the bottom takes every command below, and F2
+thin yellow line under a compressor shows how much it is turning down.
+
+The synth page shows the selected track's built-in synth as knobs, grouped as
+the sound flows: oscillator, filter, drive, envelope, LFO, chorus, reverb and
+output. Drag a knob up or right to turn it (Shift for fine steps),
+double-click it for its default; hover for the full name and value. On top
+are the tracks to pick from, the built-in presets, a file to open or save a
+preset with, and reset. A track that plays a CLAP plugin says so; its own
+window is not supported yet. The command line at the bottom takes every command below, and F2
 shows what they answered.
 
 ```bash
@@ -119,7 +128,7 @@ already. The default build leaves the window out.
 | M / S | mute / solo the selected track |
 | + / - | zoom the song in / out (Ctrl+wheel zooms around the pointer, Shift+wheel scrolls) |
 | F | follow the playhead or not |
-| Tab | switch between the arrange view and the mixer |
+| Tab | next page: arrange, mixer, synth |
 | click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
 | Ctrl+S | save the project (to the file it was opened from) |
@@ -253,6 +262,7 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/control.rs` | the typed commands, recording and export, shared by the terminal and the window |
 | `src/gui.rs` | the window (feature `gui`): transport, arrange view, command line |
 | `src/gui/mixer_page.rs` | the window's mixer page and effect settings |
+| `src/gui/synth_page.rs` | the window's synth page |
 | `src/main.rs` | command line |
 
 ## Real-time rules
@@ -302,5 +312,5 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
 restart, MIDI output, and in the window moving and editing clips, dialogs for
-opening, saving and exporting, and a piano roll. A real-time safety layer (guarding the
+opening, saving and exporting, a keyboard on screen, and a piano roll. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

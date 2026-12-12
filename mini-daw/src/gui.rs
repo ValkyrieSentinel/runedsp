@@ -1,8 +1,9 @@
 //! The window: transport on top, then one of two pages, and a command line
 //! that takes the same commands as the terminal. The arrange page has each
 //! track's head with its strip, and its clip looping along a lane under a bar
-//! ruler; the mixer page (Tab) has a column per track with its effects, reverb
-//! send, fader and meter.
+//! ruler; the mixer page has a column per track with its effects, reverb send,
+//! fader and meter; the synth page has the selected track's synth as knobs.
+//! Tab goes from page to page.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
 //! engine exactly as the terminal does: faders, mutes and meters through the
@@ -32,6 +33,7 @@ use crate::project::{ClipSpec, Session};
 use crate::sequence::Sequence;
 
 mod mixer_page;
+mod synth_page;
 use mixer_page::FxTarget;
 
 /// What the window needs. `stop_audio` stops the audio backend; it runs after
@@ -223,12 +225,17 @@ struct App {
     page: Page,
     /// The effect whose settings the mixer page shows.
     fx_open: Option<FxTarget>,
+    /// The preset each track last loaded, as shown on the synth page.
+    presets: Vec<Option<String>>,
+    /// The file the synth page opens and saves presets with.
+    preset_file: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Arrange,
     Mixer,
+    Synth,
 }
 
 const LOG_LINES: usize = 300;
@@ -257,14 +264,25 @@ impl App {
             view: View { start: 0.0, ppb: 24.0, follow: true },
             page: Page::Arrange,
             fx_open: None,
+            presets: Vec::new(),
+            preset_file: String::new(),
         };
+        app.presets = app
+            .session
+            .tracks
+            .iter()
+            .map(|t| {
+                let p = t.spec.preset.as_deref().filter(|_| t.params.is_some())?;
+                Some(std::path::Path::new(p).file_name().map_or(p.to_string(), |f| f.to_string_lossy().into()))
+            })
+            .collect();
         app.sync_clips();
         for w in std::mem::take(&mut app.session.warnings) {
             app.say(w);
         }
         app.say(
             "Space play/stop, Home rewind, R record, Up/Down pick a track, M mute, S solo, + - zoom, F follow, \
-             Tab mixer, / command line, F2 log",
+             Tab next page, / command line, F2 log",
         );
         app
     }
@@ -338,7 +356,12 @@ impl App {
 
     /// Keys that work while the command line is not being typed in.
     fn keys(&mut self, ctx: &egui::Context) {
-        let typing = ctx.egui_wants_keyboard_input();
+        // Only a text box keeps the keys to itself. A fader or knob that took
+        // focus when clicked gives it back, so Space and the rest still work.
+        let typing = ctx.text_edit_focused() || self.tempo_editing;
+        if !typing && let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
         let pressed = |key: Key, m: Modifiers| ctx.input_mut(|i| i.consume_key(m, key));
         if pressed(Key::S, Modifiers::COMMAND) {
             self.save(ctx);
@@ -383,7 +406,11 @@ impl App {
             self.focus_line = true;
         }
         if pressed(Key::Tab, none) {
-            self.page = if self.page == Page::Arrange { Page::Mixer } else { Page::Arrange };
+            self.page = match self.page {
+                Page::Arrange => Page::Mixer,
+                Page::Mixer => Page::Synth,
+                Page::Synth => Page::Arrange,
+            };
         }
         if pressed(Key::F, none) {
             self.view.follow = !self.view.follow;
@@ -483,7 +510,7 @@ impl App {
                 .on_hover_text("Grid for recorded notes");
 
             ui.add_space(10.0);
-            for (page, name) in [(Page::Arrange, "arrange"), (Page::Mixer, "mixer")] {
+            for (page, name) in [(Page::Arrange, "arrange"), (Page::Mixer, "mixer"), (Page::Synth, "synth")] {
                 if toggle_text(ui, name, self.page == page).on_hover_text("Switch pages (Tab)").clicked() {
                     self.page = page;
                 }
@@ -728,6 +755,11 @@ impl eframe::App for App {
                     .show(ui, |ui| self.arrange(ui));
             }
             Page::Mixer => self.mixer(ui),
+            Page::Synth => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 8)))
+                    .show(ui, |ui| self.synth(ui));
+            }
         }
 
         // redraw often only while something moves
