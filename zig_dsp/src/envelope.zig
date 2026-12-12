@@ -18,14 +18,12 @@ pub const CurveShape = enum {
     pub fn apply(self: CurveShape, progress: f32) f32 {
         return switch (self) {
             .linear => progress,
-            .exponential => {
-                if (progress <= 0.0) return 0.0;
-                return std.math.pow(f32, progress, 0.3);
-            },
-            .logarithmic => {
-                if (progress >= 1.0) return 1.0;
-                return 1.0 - std.math.pow(f32, 1.0 - progress, 0.3);
-            },
+            // A real exponential (1 - e^-5x, scaled to reach 1 at x = 1).
+            // The old pow(x, 0.3) is vertical at 0: a 10 ms attack jumped
+            // to 16% on its first sample, and a release fell by a quarter
+            // in its first 1%, both heard as clicks.
+            .exponential => expCurve(progress),
+            .logarithmic => 1.0 - expCurve(1.0 - progress),
             .scurve => {
                 const x = std.math.clamp(progress, 0.0, 1.0);
                 return x * x * (3.0 - 2.0 * x);
@@ -33,6 +31,12 @@ pub const CurveShape = enum {
         };
     }
 };
+
+fn expCurve(x: f32) f32 {
+    const t = std.math.clamp(x, 0.0, 1.0);
+    const k: f32 = 5.0;
+    return (1.0 - @exp(-k * t)) / (1.0 - @exp(-k));
+}
 
 pub const LoopMode = enum {
     off,
@@ -74,6 +78,7 @@ pub const AdsrEnvelope = struct {
 
     stage_progress: f32,
     hold_counter: f32,
+    release_start_level: f32,
 
     pub fn init(sample_rate: f32) AdsrEnvelope {
         return AdsrEnvelope{
@@ -103,6 +108,7 @@ pub const AdsrEnvelope = struct {
 
             .stage_progress = 0.0,
             .hold_counter = 0.0,
+            .release_start_level = 0.0,
         };
     }
 
@@ -182,6 +188,8 @@ pub const AdsrEnvelope = struct {
             self.loop_mode = .off;
         }
 
+        // Fade out from wherever the level is now (attack, decay or sustain).
+        self.release_start_level = self.current_level;
         self.state = .release;
         self.stage_progress = 0.0;
     }
@@ -274,12 +282,7 @@ pub const AdsrEnvelope = struct {
 
                 const curved_progress = self.release_shape.apply(self.stage_progress);
 
-                const release_start_level = if (self.stage_progress < 0.01)
-                    self.current_level
-                else
-                    sustain_level_mod;
-
-                self.current_level = release_start_level * (1.0 - curved_progress);
+                self.current_level = self.release_start_level * (1.0 - curved_progress);
 
                 if (self.stage_progress >= 1.0 or self.current_level < 0.0001) {
                     self.current_level = 0.0;
@@ -304,3 +307,52 @@ pub const AdsrEnvelope = struct {
         return self.current_level;
     }
 };
+
+const testing = std.testing;
+
+fn runRelease(release_s: f32) struct { samples: usize, max_step: f32 } {
+    var env = AdsrEnvelope.init(48000.0);
+    env.setAttack(0.01);
+    env.setDecay(0.1);
+    env.setSustain(0.6);
+    env.setRelease(release_s);
+    env.triggerOn(1.0);
+    var prev: f32 = 0.0;
+    var max_step: f32 = 0.0;
+    for (0..24000) |_| {
+        const v = env.process();
+        max_step = @max(max_step, @abs(v - prev));
+        prev = v;
+    }
+    env.triggerOff();
+    var n: usize = 0;
+    while (!env.isIdle() and n < 48000 * 10) : (n += 1) {
+        const v = env.process();
+        max_step = @max(max_step, @abs(v - prev));
+        prev = v;
+    }
+    return .{ .samples = n, .max_step = max_step };
+}
+
+test "release lasts about as long as it is set, without jumps" {
+    for ([_]f32{ 0.12, 0.5, 3.0 }) |rel| {
+        const r = runRelease(rel);
+        const secs = @as(f32, @floatFromInt(r.samples)) / 48000.0;
+        // The exponential tail drops below -80 dB a little before the end.
+        try testing.expect(secs > rel * 0.5 and secs <= rel * 1.01);
+        // 10 ms attack and the release: no step bigger than 2% of full scale.
+        try testing.expect(r.max_step < 0.02);
+    }
+}
+
+test "release from the middle of the attack starts where the level is" {
+    var env = AdsrEnvelope.init(48000.0);
+    env.setAttack(0.1);
+    env.setRelease(0.2);
+    env.triggerOn(1.0);
+    var level: f32 = 0.0;
+    for (0..2400) |_| level = env.process();
+    env.triggerOff();
+    const next = env.process();
+    try testing.expect(@abs(next - level) < 0.01);
+}

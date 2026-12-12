@@ -110,12 +110,11 @@ pub const WavetableOsc = struct {
     pub fn setFrequency(self: *WavetableOsc, base_freq: f32) void {
         self.current_mip = getMipLevel(base_freq);
 
-        var steps_arr: [VECTOR_SIZE]f32 = undefined;
-        inline for (0..VECTOR_SIZE) |i| {
-            const detune = 1.0 + (@as(f32, @floatFromInt(i)) - 3.5) * 0.0015;
-            steps_arr[i] = (base_freq * detune) / self.sample_rate;
-        }
-        self.phase_step = @as(FloatVec, steps_arr);
+        // Every lane holds the same per-sample step: the lanes are 8
+        // consecutive samples of one oscillator, not 8 detuned copies.
+        // (Reading a different detuned lane on each sample played the note
+        // 3 octaves low and buzzed at sample_rate / 8.)
+        self.phase_step = @splat(base_freq / self.sample_rate);
     }
 
     pub fn setMorphPosition(self: *WavetableOsc, pos: f32) void {
@@ -256,20 +255,52 @@ pub const WavetableOsc = struct {
     pub fn process_block(self: *WavetableOsc, out_buffer: []f32) void {
         var samples_arr: [VECTOR_SIZE]f32 = undefined;
 
+        // One phase advanced once per output sample.
+        var p = self.phase[0];
+        const step = self.phase_step[0];
+
         inline for (0..VECTOR_SIZE) |i| {
-            const osc_sample = self.processOscSample(self.phase[i]);
+            const osc_sample = self.processOscSample(p);
             const final_sample = self.processChorusSample(osc_sample);
             samples_arr[i] = final_sample;
+            p += step;
+            p -= @floor(p);
         }
 
-        self.phase = self.phase + self.phase_step;
-
-        const one_vec: FloatVec = @splat(1.0);
-        const wrap_mask = self.phase >= one_vec;
-        self.phase = @select(f32, wrap_mask, self.phase - one_vec, self.phase);
+        self.phase = @splat(p);
 
         inline for (0..VECTOR_SIZE) |i| {
             out_buffer[i] = samples_arr[i];
         }
     }
 };
+
+const testing = std.testing;
+
+test "plays the note at its own pitch, without a buzz at sample_rate / 8" {
+    const sr: f32 = 48000.0;
+    const osc = try testing.allocator.create(WavetableOsc);
+    defer testing.allocator.destroy(osc);
+    osc.initInto(220.0, sr);
+    osc.enableChorus(false);
+
+    var buf: [VECTOR_SIZE]f32 = undefined;
+    var prev: f32 = 0.0;
+    var rising: usize = 0;
+    var max_step: f32 = 0.0;
+    const blocks = 6000; // 1 second
+    for (0..blocks) |b| {
+        osc.process_block(&buf);
+        for (buf) |x| {
+            if (b > 0) {
+                if (prev < 0.0 and x >= 0.0) rising += 1;
+                max_step = @max(max_step, @abs(x - prev));
+            }
+            prev = x;
+        }
+    }
+    // 220 Hz for one second: about 220 upward zero crossings.
+    try testing.expect(rising >= 215 and rising <= 225);
+    // A sine at 220 Hz moves at most 2*pi*220/48000 ~ 0.03 per sample.
+    try testing.expect(max_step < 0.05);
+}
