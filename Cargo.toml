@@ -5,6 +5,9 @@ edition = "2021"
 authors = ["ValkyrieSentinel <valkyriesentinel@gmail.com>"]
 description = "High-performance SIMD Synth Engine with Kernel-level eBPF Guard"
 
+[workspace]
+members = [".", "mini-daw"]
+
 [lib]
 crate-type = ["cdylib"]
 

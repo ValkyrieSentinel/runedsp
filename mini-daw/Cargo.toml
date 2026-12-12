@@ -1,0 +1,22 @@
+[package]
+name = "mini-daw"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal DAW core: audio graph, transport/clock, CLAP hosting and JACK output"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap-sys = "0.6"
+ctrlc = { version = "3", optional = true }
+hound = "3.5"
+jack = { version = "0.14", optional = true }
+libloading = "0.9"
+midly = "0.5"
+rtrb = "0.4"
+
+[features]
+# JACK output. Needs the JACK development files (pkg-config jack) to build.
+# Without it only offline rendering (--render) is available.
+default = ["jack"]
+jack = ["dep:jack", "dep:ctrlc"]
