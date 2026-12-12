@@ -3,7 +3,8 @@
 //! track's head with its strip, and its clip looping along a lane under a bar
 //! ruler; the mixer page has a column per track with its effects, reverb send,
 //! fader and meter; the synth page has the selected track's synth as knobs,
-//! with a keyboard under them. Tab goes from page to page.
+//! with a keyboard under them. Tab goes from page to page. The file menu
+//! opens the dialogs for opening, saving and exporting.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
 //! engine exactly as the terminal does: faders, mutes and meters through the
@@ -17,7 +18,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ use crate::mixer::{MAX_VOLUME_DB, Strip, gain_to_db};
 use crate::project::{ClipSpec, Session};
 use crate::sequence::Sequence;
 
+mod dialogs;
 mod keyboard;
 mod mixer_page;
 mod synth_page;
@@ -52,8 +54,11 @@ pub struct Parts {
     pub stop_audio: Box<dyn FnOnce()>,
 }
 
-/// Opens the window and returns when it is closed.
-pub fn run(parts: Parts) -> Result<(), String> {
+/// Opens the window and returns when it is closed: with a project file when
+/// one was picked to open, which the caller starts mini-daw again with.
+pub fn run(parts: Parts) -> Result<Option<PathBuf>, String> {
+    let reopen = Arc::new(Mutex::new(None));
+    let for_app = reopen.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&parts.title)
@@ -69,10 +74,11 @@ pub fn run(parts: Parts) -> Result<(), String> {
             theme::apply(&cc.egui_ctx);
             // + and - zoom the song, not the whole window
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            Ok(Box::new(App::new(parts)))
+            Ok(Box::new(App::new(parts, for_app)))
         }),
     )
-    .map_err(|e| format!("cannot open the window: {e}"))
+    .map_err(|e| format!("cannot open the window: {e}"))?;
+    Ok(reopen.lock().unwrap().take())
 }
 
 /// The palette. Dark, flat, one warm accent.
@@ -232,6 +238,10 @@ struct App {
     preset_file: String,
     /// The keyboard under the synth page.
     piano: keyboard::Piano,
+    /// The open dialog, if any.
+    dialog: Option<dialogs::Dialog>,
+    /// The project to start again with once the window closes.
+    reopen: Arc<Mutex<Option<PathBuf>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -246,7 +256,7 @@ const LOG_LINES: usize = 300;
 const KEYBOARD_H: f32 = 96.0;
 
 impl App {
-    fn new(p: Parts) -> Self {
+    fn new(p: Parts, reopen: Arc<Mutex<Option<PathBuf>>>) -> Self {
         let tempo = p.handle.status().tempo();
         let meters = vec![Meter::default(); p.session.tracks.len() + 2];
         let mut app = App {
@@ -272,6 +282,8 @@ impl App {
             presets: Vec::new(),
             preset_file: String::new(),
             piano: keyboard::Piano::default(),
+            dialog: None,
+            reopen,
         };
         app.presets = app
             .session
@@ -351,12 +363,10 @@ impl App {
 
     fn save(&mut self, ctx: &egui::Context) {
         match self.project.clone() {
-            Some(p) => self.run(ctx, &format!("save-project {}", p.display())),
-            None => {
-                self.say("no project file yet: type save-project NAME.daw");
-                self.line = "save-project ".into();
-                self.focus_line = true;
+            Some(p) => {
+                self.save_to(ctx, &p);
             }
+            None => self.save_as_dialog(),
         }
     }
 
@@ -369,8 +379,17 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
         let pressed = |key: Key, m: Modifiers| ctx.input_mut(|i| i.consume_key(m, key));
+        if pressed(Key::S, Modifiers::COMMAND | Modifiers::SHIFT) {
+            self.save_as_dialog();
+        }
         if pressed(Key::S, Modifiers::COMMAND) {
             self.save(ctx);
+        }
+        if pressed(Key::O, Modifiers::COMMAND) {
+            self.open_dialog();
+        }
+        if pressed(Key::E, Modifiers::COMMAND) {
+            self.export_dialog();
         }
         if pressed(Key::Q, Modifiers::COMMAND) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -378,7 +397,7 @@ impl App {
         if pressed(Key::F2, Modifiers::NONE) {
             self.show_log = !self.show_log;
         }
-        if typing {
+        if typing || self.dialog.is_some() {
             return;
         }
         // on the synth page with `keys` on, the letters play notes instead
@@ -453,6 +472,30 @@ impl App {
         let playing = status.is_playing();
         let recording = self.studio.recording().is_some();
         ui.horizontal_centered(|ui| {
+            ui.menu_button("file", |ui| {
+                let item = |ui: &mut egui::Ui, text: &str, keys: &str| {
+                    ui.add(egui::Button::new(text).shortcut_text(egui::RichText::new(keys).color(theme::DIM)))
+                        .clicked()
+                };
+                if item(ui, "open...", "Ctrl+O") {
+                    self.open_dialog();
+                }
+                if item(ui, "save", "Ctrl+S") {
+                    self.save(&ctx);
+                }
+                if item(ui, "save as...", "Ctrl+Shift+S") {
+                    self.save_as_dialog();
+                }
+                ui.separator();
+                if item(ui, "export...", "Ctrl+E") {
+                    self.export_dialog();
+                }
+                ui.separator();
+                if item(ui, "quit", "Ctrl+Q") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.add_space(6.0);
             if icon_button(ui, Icon::Rewind, false, theme::TEXT).on_hover_text("Rewind (Home)").clicked() {
                 self.send(Command::Rewind);
             }
@@ -776,6 +819,8 @@ impl eframe::App for App {
                     .show(ui, |ui| self.synth(ui));
             }
         }
+
+        self.dialogs(&ctx);
 
         // redraw often only while something moves
         let busy = self.handle.status().is_playing()

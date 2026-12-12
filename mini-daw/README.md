@@ -114,6 +114,16 @@ octave shown, Q 2 W 3 E R 5 T 6 Y 7 U and I 9 O 0 P the next, and Left and
 Right move the octaves. Those letters then play notes instead of their
 shortcuts, so record with the button on top. `vel` sets how hard they play.
 
+The `file` menu on the left of the transport opens, saves and exports, in
+dialogs drawn in the window: each shows a folder with its files (double-click
+one, or type a name). Opening a project starts mini-daw again with it, after
+saving the one playing if you like; a file that would not load says why and
+leaves the window as it was. The export dialog picks the format (WAV, FLAC,
+MP3 in a build with it, MIDI), the whole song or one track, the length in
+loops or bars, the ring-out and the bit depth, and renders while playback
+goes on. While a take records, a small box in the corner shows how far it
+got, with the grid and keep or drop.
+
 The command line at the bottom takes every command below, and F2
 shows what they answered.
 
@@ -141,7 +151,10 @@ already. The default build leaves the window out.
 | Tab | next page: arrange, mixer, synth |
 | click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
-| Ctrl+S | save the project (to the file it was opened from) |
+| Ctrl+S | save the project (to its file; the first time, asks for a name) |
+| Ctrl+Shift+S | save the project under another name |
+| Ctrl+O | open a project |
+| Ctrl+E | export the song |
 | F2 | show or hide the log |
 | Ctrl+Q | quit |
 
@@ -321,6 +334,5 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
-restart, MIDI output, and in the window moving and editing clips, dialogs for
-opening, saving and exporting, and a piano roll. A real-time safety layer (guarding the
+restart, MIDI output, and in the window moving and editing clips, and a piano roll. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

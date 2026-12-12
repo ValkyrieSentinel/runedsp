@@ -380,6 +380,11 @@ impl Studio {
     }
 
     /// The track a take is being recorded on, if one is.
+    /// The folder takes are saved in: the project's, or the current one.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn recording(&self) -> Option<usize> {
         self.take.as_ref().map(|t| t.track)
     }
@@ -569,17 +574,26 @@ pub fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, s
         }
         i += 2;
     }
-    if let Err(e) = export::Format::from_path(Path::new(file)) {
+    start_export(&absolute(file), settings, session, handle, studio);
+}
+
+/// Exports the song as it is now to `file` on a thread of its own; what came
+/// of it goes to the console. False if the file name asks for no format.
+pub fn start_export(file: &Path, settings: Settings, session: &Session, handle: &EngineHandle, studio: &Studio) -> bool {
+    let con = studio.console.clone();
+    if let Err(e) = export::Format::from_path(file) {
         say!(con, "{e}");
-        return;
+        return false;
     }
-    let file = absolute(file);
+    let settings = Settings { sample_rate: studio.sample_rate, ..settings };
+    let file = file.to_path_buf();
     let spec = session.snapshot(handle.mixer(), handle.status().tempo());
     say!(con, "exporting {}...", file.display());
     std::thread::spawn(move || match export::export(&spec, &file, &settings) {
         Ok(report) => say!(con, "{}", export_text(&file, &report, &settings)),
         Err(e) => say!(con, "export failed: {e}"),
     });
+    true
 }
 
 /// `reverb`, `reverb decay 3`, `reverb return -2`.
@@ -823,11 +837,14 @@ mod tests {
         assert_eq!(parse_grid("0/4"), None);
 
         let dir = std::env::temp_dir().join(format!("mini-daw-takes-{}", std::process::id()));
+        // a folder left by an earlier run with the same process id
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let first = take_file(&dir, "lead synth");
         assert_eq!(first.file_name().unwrap(), "lead-synth-take1.mid");
         std::fs::write(&first, b"").unwrap();
         assert_eq!(take_file(&dir, "lead synth").file_name().unwrap(), "lead-synth-take2.mid");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(feature = "builtin-synth")]
