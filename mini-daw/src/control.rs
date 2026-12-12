@@ -1,0 +1,855 @@
+//! The control side shared by the terminal and the window: typed commands,
+//! recording takes and starting exports. Everything here runs on the control
+//! thread and reaches the engine only through atomics and the engine's
+//! lock-free queues, so the audio thread never waits on it.
+//!
+//! Commands write their answers to a [`Console`] instead of stdout, so the
+//! terminal prints them and the window shows them.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::engine::{Command, EngineHandle};
+use crate::export::{self, Length, Settings};
+use crate::fx::{FxChainControls, FxKind, REVERB_PARAMS};
+use crate::midi_out::{self, MidiPart};
+use crate::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
+use crate::project::{self, ClipSpec, Session};
+use crate::sequence::{SeqEvent, Sequence};
+use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, SynthParams};
+
+/// Where commands write their answers. Cheap to clone; clones share the same
+/// lines, so an export running on another thread can report back.
+#[derive(Clone, Default)]
+pub struct Console {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Console {
+    pub fn say(&self, line: impl Into<String>) {
+        if let Ok(mut lines) = self.lines.lock() {
+            lines.push(line.into());
+        }
+    }
+
+    /// Takes every line written since the last call, oldest first.
+    pub fn drain(&self) -> Vec<String> {
+        self.lines.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
+    }
+}
+
+/// `say!(con, "...", args)`: like `println!`, into a [`Console`].
+macro_rules! say {
+    ($con:expr, $($arg:tt)*) => {
+        $con.say(format!($($arg)*))
+    };
+}
+
+/// Turns a path typed on the command line into an absolute one, so it still
+/// points at the same file when written into a project somewhere else.
+/// points at the same file when written into a project somewhere else.
+pub fn absolute(p: impl Into<PathBuf>) -> PathBuf {
+    let p = p.into();
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+pub fn print_params(con: &Console, params: Option<&SynthParams>) {
+    for (i, p) in PARAMS.iter().enumerate() {
+        let value = params.map(|s| s.get(i)).unwrap_or(p.default);
+        let range = match p.kind {
+            ParamKind::Choice(names) => names.join(" | "),
+            ParamKind::Bool => "on | off".to_string(),
+            _ => format!("{} .. {}{}", p.format(p.min), p.format(p.max), p.unit),
+        };
+        say!(con, "{:24} {:>14}   {:18} {}", p.id, p.format(value), p.name, range);
+    }
+}
+
+pub fn db_text(db: f32) -> String {
+    if db <= crate::mixer::MIN_VOLUME_DB {
+        "-inf dB".into()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+pub fn pan_text(pan: f32) -> String {
+    let pct = (pan * 100.0).round() as i32;
+    match pct {
+        0 => "C".into(),
+        p if p < 0 => format!("L{}", -p),
+        p => format!("R{p}"),
+    }
+}
+
+pub fn clip_text(c: &ClipSpec, beats: f64) -> String {
+    let what = match c {
+        ClipSpec::None => return "no clip".into(),
+        ClipSpec::Demo(n) => format!("demo:{n}"),
+        ClipSpec::Midi { path, part } => {
+            let file = path.file_name().map_or_else(|| path.display().to_string(), |f| f.to_string_lossy().into());
+            match part {
+                Some(n) => format!("{file}#{n}"),
+                None => file,
+            }
+        }
+    };
+    format!("{what} ({} bars)", trim(beats / 4.0))
+}
+
+pub fn trim(x: f64) -> String {
+    let s = format!("{x:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+pub fn print_tracks(con: &Console, session: &Session, mixer: &Mixer) {
+    let selected = mixer.selected();
+    say!(con, "    #  {:14} {:16} {:>10} {:>5}  M S {:>10}  {:12} clip", "track", "instrument", "volume", "pan", "send", "fx");
+    for (i, t) in session.tracks.iter().enumerate() {
+        let s = &mixer.tracks()[i];
+        say!(con, 
+            "{} {:2}  {:14} {:16} {:>10} {:>5}  {} {} {:>10}  {:12} {}",
+            if i == selected { ">" } else { " " },
+            i + 1,
+            t.spec.name,
+            t.instrument_name,
+            db_text(s.volume_db()),
+            pan_text(s.pan()),
+            if s.is_muted() { "M" } else { "." },
+            if s.is_soloed() { "S" } else { "." },
+            if s.send_db() <= MIN_VOLUME_DB { "off".to_string() } else { db_text(s.send_db()) },
+            fx_summary(s.fx()),
+            clip_text(&t.spec.clip, t.clip_beats),
+        );
+    }
+    say!(con, 
+        "       {:14} {:16} {:>10} {:>5}      {:>10}  -",
+        "reverb return", "", db_text(mixer.reverb_return().volume_db()), "", ""
+    );
+    say!(con, 
+        "       {:14} {:16} {:>10} {:>5}      {:>10}  {}",
+        "master", "", db_text(mixer.master().volume_db()), "", "", fx_summary(mixer.master().fx())
+    );
+}
+
+pub fn meter_text(peaks: (f32, f32)) -> String {
+    let peak = peaks.0.max(peaks.1);
+    let db = gain_to_db(peak);
+    let bar_len = if db.is_finite() { ((db + 60.0) / 2.0).clamp(0.0, 30.0) as usize } else { 0 };
+    format!(
+        "{:>9}  {}{}",
+        if db.is_finite() { format!("{db:.1} dB") } else { "silent".into() },
+        "#".repeat(bar_len),
+        if peak > 1.0 { "  CLIP" } else { "" }
+    )
+}
+
+pub fn print_meters(con: &Console, session: &Session, mixer: &Mixer) {
+    for (i, t) in session.tracks.iter().enumerate() {
+        say!(con, "  {:2} {:14} {}", i + 1, t.spec.name, meter_text(mixer.tracks()[i].take_peaks()));
+    }
+    say!(con, "     {:14} {}", "reverb", meter_text(mixer.reverb_return().take_peaks()));
+    say!(con, "     {:14} {}", "master", meter_text(mixer.master().take_peaks()));
+}
+
+pub fn save_project(session: &Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
+    let file = absolute(file);
+    let base = file.parent().unwrap_or(Path::new("."));
+    let text = session.snapshot(mixer, tempo).to_text(base);
+    std::fs::write(&file, text).map_err(|e| format!("cannot save {}: {e}", file.display()))
+}
+
+/// What a typed command did.
+pub enum Outcome {
+    /// Handled; print the status line afterwards.
+    Status,
+    /// Handled, nothing more to print.
+    Done,
+    /// Send this to the engine, then print the status line.
+    Send(Command),
+    Quit,
+}
+
+/// Handles one typed line. Everything here runs on the control thread and
+/// reaches the engine only through atomics and the command queue.
+pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
+    let con = studio.console.clone();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let Some((&cmd, args)) = words.split_first() else {
+        return Outcome::Status;
+    };
+    match cmd {
+        "rec" | "record" => return rec_command(args, session, handle, studio),
+        "export" => {
+            export_command(args, session, handle, studio);
+            return Outcome::Done;
+        }
+        _ => {}
+    }
+    let mixer = handle.mixer();
+    let tempo = handle.status().tempo();
+
+    // `vol 2 -6` or `vol -6`: an optional track, then the rest
+    let target = |args: &[&str], with_value: bool| -> Result<(usize, Vec<String>), String> {
+        let explicit = if with_value { args.len() >= 2 } else { !args.is_empty() };
+        if explicit {
+            let i = session
+                .find(args[0])
+                .ok_or_else(|| format!("no track {:?}, see `tracks`", args[0]))?;
+            Ok((i, args[1..].iter().map(|s| s.to_string()).collect()))
+        } else {
+            let i = mixer.selected();
+            if i >= session.tracks.len() {
+                return Err("no track selected, use `sel 1`".into());
+            }
+            Ok((i, args.iter().map(|s| s.to_string()).collect()))
+        }
+    };
+
+    match cmd {
+        "p" | "play" => Outcome::Send(Command::Play),
+        "s" | "stop" => Outcome::Send(Command::Stop),
+        "r" | "rewind" => Outcome::Send(Command::Rewind),
+        "t" | "tempo" => match args.first().and_then(|w| w.parse::<f64>().ok()) {
+            Some(bpm) => Outcome::Send(Command::SetTempo(bpm)),
+            None => {
+                say!(con, "usage: t 128");
+                Outcome::Done
+            }
+        },
+        "q" | "quit" => Outcome::Quit,
+        "i" | "info" => Outcome::Status,
+        "tracks" | "mix" | "mixer" => {
+            print_tracks(&con, session, mixer);
+            Outcome::Done
+        }
+        "meter" | "meters" => {
+            print_meters(&con, session, mixer);
+            Outcome::Done
+        }
+        "sel" | "select" => {
+            match args.first().map(|a| session.find(a)) {
+                Some(Some(i)) => {
+                    mixer.select(i);
+                    let t = &session.tracks[i];
+                    say!(con, "selected {} {} ({})", i + 1, t.spec.name, t.instrument_name);
+                }
+                Some(None) => say!(con, "no track {:?}, see `tracks`", args[0]),
+                None => say!(con, "usage: sel 2  (or a track name)"),
+            }
+            Outcome::Done
+        }
+        "vol" | "volume" | "pan" => {
+            match target(args, true) {
+                Ok((i, rest)) => match rest.first().and_then(|v| v.parse::<f32>().ok()) {
+                    Some(v) => {
+                        let s = &mixer.tracks()[i];
+                        let name = &session.tracks[i].spec.name;
+                        if cmd == "pan" {
+                            say!(con, "{name}: pan {}", pan_text(s.set_pan(v)));
+                        } else {
+                            say!(con, "{name}: {}", db_text(s.set_volume_db(v)));
+                        }
+                    }
+                    None if cmd == "pan" => say!(con, "usage: pan 2 -0.5  (-1 left .. 1 right)"),
+                    None => say!(con, "usage: vol 2 -6  (dB, up to +6)"),
+                },
+                Err(e) => say!(con, "{e}"),
+            }
+            Outcome::Done
+        }
+        "mute" | "solo" => {
+            match target(args, false) {
+                Ok((i, _)) => {
+                    let s = &mixer.tracks()[i];
+                    let name = &session.tracks[i].spec.name;
+                    if cmd == "mute" {
+                        s.set_mute(!s.is_muted());
+                        say!(con, "{name}: mute {}", if s.is_muted() { "on" } else { "off" });
+                    } else {
+                        s.set_solo(!s.is_soloed());
+                        say!(con, "{name}: solo {}", if s.is_soloed() { "on" } else { "off" });
+                    }
+                }
+                Err(e) => say!(con, "{e}"),
+            }
+            Outcome::Done
+        }
+        "master" => {
+            match args.first().and_then(|v| v.parse::<f32>().ok()) {
+                Some(v) => say!(con, "master: {}", db_text(mixer.master().set_volume_db(v))),
+                None => say!(con, "usage: master -3"),
+            }
+            Outcome::Done
+        }
+        "save-project" => {
+            match args {
+                [file] => match save_project(session, mixer, tempo, Path::new(file)) {
+                    Ok(()) => say!(con, "saved {file}"),
+                    Err(e) => say!(con, "{e}"),
+                },
+                _ => say!(con, "usage: save-project my-song.daw"),
+            }
+            Outcome::Done
+        }
+        "send" => {
+            match args {
+                [which, value] => match session.find(which) {
+                    Some(i) => {
+                        let v = if value.eq_ignore_ascii_case("off") { Some(MIN_VOLUME_DB) } else { value.parse::<f32>().ok() };
+                        match v {
+                            Some(v) => {
+                                let db = mixer.tracks()[i].set_send_db(v);
+                                say!(con, "{}: reverb send {}", session.tracks[i].spec.name, db_text(db));
+                            }
+                            None => say!(con, "usage: send 2 -12  (dB, or off)"),
+                        }
+                    }
+                    None => say!(con, "no track {which:?}, see `tracks`"),
+                },
+                _ => say!(con, "usage: send 2 -12  (dB, or off)"),
+            }
+            Outcome::Done
+        }
+        "reverb" => {
+            reverb_command(&con, mixer, args);
+            Outcome::Done
+        }
+        "fx" => {
+            fx_command(&con, session, mixer, args);
+            Outcome::Done
+        }
+        "set" | "params" | "preset" | "presets" | "save" => {
+            synth_command(&con, session, mixer.selected(), cmd, args);
+            Outcome::Done
+        }
+        other => {
+            say!(con, "unknown command {other:?}, see --help");
+            Outcome::Done
+        }
+    }
+}
+
+/// The control side of recording and export while JACK runs.
+pub struct Studio {
+    sample_rate: u32,
+    /// Where takes are saved: the project's folder, or the current one.
+    dir: PathBuf,
+    take: Option<Take>,
+    incoming: Vec<SeqEvent>,
+    /// Where every command writes its answers.
+    pub console: Console,
+}
+
+/// A recording in progress.
+struct Take {
+    track: usize,
+    /// Song position when it started, in beats.
+    start: f64,
+    events: Vec<SeqEvent>,
+}
+
+impl Studio {
+    /// `dir` is where takes are saved.
+    pub fn new(sample_rate: u32, dir: PathBuf) -> Self {
+        Studio {
+            sample_rate,
+            dir,
+            take: None,
+            incoming: Vec::with_capacity(4096),
+            console: Console::default(),
+        }
+    }
+
+    /// Collects what the engine recorded and frees clips it is done with.
+    /// Call often: the engine's queue is finite.
+    pub fn poll(&mut self, handle: &mut EngineHandle) {
+        self.incoming.clear();
+        handle.take_recorded(&mut self.incoming);
+        if let Some(t) = &mut self.take {
+            t.events.append(&mut self.incoming);
+        }
+        handle.free_old_clips();
+    }
+
+    /// The track a take is being recorded on, if one is.
+    pub fn recording(&self) -> Option<usize> {
+        self.take.as_ref().map(|t| t.track)
+    }
+}
+
+/// `1/16` as a length in beats (0.25).
+pub fn parse_grid(text: &str) -> Option<f64> {
+    let (n, d) = text.split_once('/')?;
+    let (n, d) = (n.parse::<f64>().ok()?, d.parse::<f64>().ok()?);
+    (n > 0.0 && d > 0.0).then(|| 4.0 * n / d)
+}
+
+/// A free name for a take: `bass-take1.mid`, `bass-take2.mid`, ...
+pub fn take_file(dir: &Path, track: &str) -> PathBuf {
+    let name: String = track
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let name = if name.is_empty() { "track".to_string() } else { name };
+    (1..)
+        .map(|n| dir.join(format!("{name}-take{n}.mid")))
+        .find(|p| !p.exists())
+        .expect("some name is free")
+}
+
+/// `rec`, `rec stop [1/16]`, `rec cancel`.
+pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
+    use std::time::Duration;
+    let con = studio.console.clone();
+    match args {
+        [] => {
+            if studio.take.is_some() {
+                say!(con, "already recording: `rec stop` keeps the take, `rec cancel` drops it");
+                return Outcome::Done;
+            }
+            let track = handle.mixer().selected();
+            let Some(t) = session.tracks.get(track) else {
+                say!(con, "no track selected, use `sel 1`");
+                return Outcome::Done;
+            };
+            let name = t.spec.name.clone();
+            studio.poll(handle);
+            if handle.send(Command::Record(true)).is_err() {
+                say!(con, "engine busy, try again");
+                return Outcome::Done;
+            }
+            let start = handle.status().position_beats();
+            if !handle.status().is_playing() {
+                let _ = handle.send(Command::Play);
+            }
+            studio.take = Some(Take { track, start, events: Vec::new() });
+            say!(con, 
+                "recording {name} from bar {}: play now. `rec stop` keeps it, `rec cancel` drops it",
+                (start / 4.0).floor() as u64 + 1
+            );
+            Outcome::Done
+        }
+        ["stop", rest @ ..] => {
+            let grid = match rest {
+                [] => None,
+                [g] => match parse_grid(g) {
+                    Some(g) => Some(g),
+                    None => {
+                        say!(con, "usage: rec stop 1/16  (or 1/8, 1/4; nothing for no grid)");
+                        return Outcome::Done;
+                    }
+                },
+                _ => {
+                    say!(con, "usage: rec stop 1/16");
+                    return Outcome::Done;
+                }
+            };
+            studio.poll(handle);
+            let Some(mut take) = studio.take.take() else {
+                say!(con, "not recording, `rec` starts");
+                return Outcome::Done;
+            };
+            while handle.send(Command::Record(false)).is_err() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // let the engine finish the block that may still be recording
+            std::thread::sleep(Duration::from_millis(50));
+            handle.take_recorded(&mut take.events);
+            let end = handle.status().position_beats();
+            let notes = take.events.iter().filter(|e| e.data[0] & 0xF0 == 0x90 && e.data[2] > 0).count();
+            if notes == 0 {
+                say!(con, "nothing was played, the clip stays as it was");
+                return Outcome::Done;
+            }
+            // the song's loop: the take loops in step with the other clips
+            let unit = session
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != take.track)
+                .map(|(_, t)| t.clip_beats)
+                .fold(4.0, f64::max);
+            let clip = Sequence::from_take(&take.events, take.start, end, unit, grid);
+            let name = session.tracks[take.track].spec.name.clone();
+            let file = take_file(&studio.dir, &name);
+            let bytes = midi_out::write_smf(
+                &[MidiPart { name: &name, clip: &clip }],
+                handle.status().tempo(),
+                clip.length_beats(),
+            );
+            if let Err(e) = std::fs::write(&file, bytes) {
+                say!(con, "cannot save the take to {}: {e}", file.display());
+                return Outcome::Done;
+            }
+            let beats = clip.length_beats();
+            let t = &mut session.tracks[take.track];
+            t.spec.clip = ClipSpec::Midi { path: file.clone(), part: None };
+            t.clip_beats = beats;
+            if handle.set_clip(take.track, clip).is_err() {
+                say!(con, "engine busy; the take is saved in {}", file.display());
+                return Outcome::Done;
+            }
+            say!(con, 
+                "{name}: the take is its clip now ({} bars, {notes} notes{}), saved as {}. \
+                 `save-project` keeps it in the song",
+                trim(beats / 4.0),
+                if grid.is_some() { ", on the grid" } else { "" },
+                file.display()
+            );
+            Outcome::Done
+        }
+        ["cancel"] => {
+            if studio.take.take().is_none() {
+                say!(con, "not recording");
+            } else {
+                let _ = handle.send(Command::Record(false));
+                say!(con, "take dropped, the clip stays as it was");
+            }
+            Outcome::Done
+        }
+        _ => {
+            say!(con, "usage: rec, rec stop, rec stop 1/16, rec cancel");
+            Outcome::Done
+        }
+    }
+}
+
+/// `export song.wav`, `export bass.mid 1`, `export song.mp3 loops 4 bits 16`.
+/// The song is exported as it is now, by a second engine on another thread,
+/// so playback goes on.
+pub fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, studio: &Studio) {
+    let con = studio.console.clone();
+    const USAGE: &str = "usage: export song.wav  (or .flac .mp3 .mid; then optionally a track, \
+                         loops N, bars N, bits 16|24|32, notail)";
+    let Some((file, rest)) = args.split_first() else {
+        say!(con, "{USAGE}");
+        return;
+    };
+    let mut settings = Settings { sample_rate: studio.sample_rate, ..Settings::default() };
+    let mut i = 0;
+    while i < rest.len() {
+        let value = rest.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        match (rest[i], value) {
+            ("loops", Some(v)) => settings.length = Length::Loops(v),
+            ("bars", Some(v)) => settings.length = Length::Bars(v),
+            ("bits", Some(v)) => settings.bits = Some(v as u16),
+            ("notail", _) => {
+                settings.tail = false;
+                i += 1;
+                continue;
+            }
+            (which, _) if settings.track.is_none() => match session.find(which) {
+                Some(t) => {
+                    settings.track = Some(t);
+                    i += 1;
+                    continue;
+                }
+                None => {
+                    say!(con, "no track {which:?}; {USAGE}");
+                    return;
+                }
+            },
+            _ => {
+                say!(con, "{USAGE}");
+                return;
+            }
+        }
+        i += 2;
+    }
+    if let Err(e) = export::Format::from_path(Path::new(file)) {
+        say!(con, "{e}");
+        return;
+    }
+    let file = absolute(file);
+    let spec = session.snapshot(handle.mixer(), handle.status().tempo());
+    say!(con, "exporting {}...", file.display());
+    std::thread::spawn(move || match export::export(&spec, &file, &settings) {
+        Ok(report) => say!(con, "{}", export_text(&file, &report, &settings)),
+        Err(e) => say!(con, "export failed: {e}"),
+    });
+}
+
+/// `reverb`, `reverb decay 3`, `reverb return -2`.
+pub fn reverb_command(con: &Console, mixer: &Mixer, args: &[&str]) {
+    let rev = mixer.reverb();
+    match args {
+        [] => {
+            say!(con, "  {:10} {}", "return", db_text(mixer.reverb_return().volume_db()));
+            for (i, p) in REVERB_PARAMS.iter().enumerate() {
+                say!(con, "  {:10} {}{}   {}", p.id, p.format(rev.get(i)), p.unit, p.name);
+            }
+        }
+        ["return", value] => match value.parse::<f32>() {
+            Ok(v) => say!(con, "reverb return: {}", db_text(mixer.reverb_return().set_volume_db(v))),
+            Err(_) => say!(con, "usage: reverb return -2"),
+        },
+        [id, value] => match rev.set_text(id, value) {
+            Ok(v) => {
+                let p = REVERB_PARAMS.iter().find(|p| p.id == *id).unwrap();
+                say!(con, "reverb {id} = {}{}", p.format(v), p.unit);
+            }
+            Err(e) => say!(con, "{e}"),
+        },
+        _ => say!(con, "usage: reverb decay 3  (or just `reverb` to see them all)"),
+    }
+}
+
+pub fn fx_summary(chain: &FxChainControls) -> String {
+    let names: Vec<String> = chain
+        .slots()
+        .iter()
+        .filter_map(|s| s.kind().map(|k| if s.is_bypassed() { format!("({})", k.id()) } else { k.id().to_string() }))
+        .collect();
+    if names.is_empty() { "-".into() } else { names.join(" ") }
+}
+
+/// `fx TRACK [SLOT [PARAM VALUE | bypass | remove] | add KIND]`.
+pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]) {
+    const USAGE: &str = "usage: fx 2 | fx 2 add eq | fx 2 1 low_gain 3 | fx 2 1 bypass | fx 2 1 remove";
+    let Some((&which, rest)) = args.split_first() else {
+        say!(con, "{USAGE}");
+        return;
+    };
+    let (name, chain) = if which == "master" {
+        ("master".to_string(), mixer.master().fx())
+    } else {
+        match session.find(which) {
+            Some(i) => (session.tracks[i].spec.name.clone(), mixer.tracks()[i].fx()),
+            None => {
+                say!(con, "no track {which:?}, see `tracks`");
+                return;
+            }
+        }
+    };
+    let show_slot = |n: usize| {
+        let s = &chain.slots()[n];
+        match s.kind() {
+            None => say!(con, "{name} fx{}: empty", n + 1),
+            Some(k) => {
+                say!(con, "{name} fx{}: {}{}", n + 1, k.name(), if s.is_bypassed() { " (bypassed)" } else { "" });
+                for (i, p) in k.params().iter().enumerate() {
+                    say!(con, "    {:10} {}{}   {}", p.id, p.format(s.get(i)), p.unit, p.name);
+                }
+                if k == FxKind::Compressor {
+                    say!(con, "    most gain reduction since the last look: {:.1} dB", s.take_reduction());
+                }
+            }
+        }
+    };
+    match rest {
+        [] => {
+            for n in 0..chain.slots().len() {
+                show_slot(n);
+            }
+        }
+        ["add", kind] => match FxKind::from_id(kind) {
+            Ok(k) => match chain.first_free() {
+                Some(n) => {
+                    chain.slots()[n].set_kind(Some(k));
+                    say!(con, "{name} fx{}: {}", n + 1, k.name());
+                }
+                None => say!(con, "{name}: all {} slots are taken, remove one first", chain.slots().len()),
+            },
+            Err(e) => say!(con, "{e}"),
+        },
+        [slot, more @ ..] => {
+            let Some(n) = slot.parse::<usize>().ok().filter(|n| (1..=chain.slots().len()).contains(n)).map(|n| n - 1) else {
+                say!(con, "{USAGE}");
+                return;
+            };
+            let s = &chain.slots()[n];
+            match more {
+                [] => show_slot(n),
+                ["remove"] => {
+                    s.set_kind(None);
+                    say!(con, "{name} fx{}: empty", n + 1);
+                }
+                ["bypass"] if s.kind().is_some() => {
+                    s.set_bypass(!s.is_bypassed());
+                    say!(con, "{name} fx{}: {}", n + 1, if s.is_bypassed() { "bypassed" } else { "on" });
+                }
+                [id, value] => match s.set_text(id, value) {
+                    Ok(v) => {
+                        let p = s.kind().unwrap().params().iter().find(|p| p.id == *id).unwrap();
+                        say!(con, "{name} fx{}: {id} = {}{}", n + 1, p.format(v), p.unit);
+                    }
+                    Err(e) => say!(con, "{name} fx{}: {e}", n + 1),
+                },
+                _ => say!(con, "{USAGE}"),
+            }
+        }
+    }
+}
+
+/// The built-in synth's commands, on the selected track.
+pub fn synth_command(con: &Console, session: &Session, selected: usize, cmd: &str, args: &[&str]) {
+    if cmd == "presets" {
+        let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|(n, _)| *n).collect();
+        say!(con, "built in: {}  (or a file: preset my.preset)", names.join(", "));
+        return;
+    }
+    let Some(track) = session.tracks.get(selected) else {
+        say!(con, "no track selected, use `sel 1`");
+        return;
+    };
+    let Some(params) = track.params.as_deref() else {
+        say!(con, 
+            "track {} plays {}, `{cmd}` works only with the built-in synth",
+            track.spec.name, track.instrument_name
+        );
+        return;
+    };
+    let name = &track.spec.name;
+    match (cmd, args) {
+        ("set", [id, value @ ..]) if !value.is_empty() => match params.set_text(id, &value.join(" ")) {
+            Ok(v) => {
+                let i = crate::synth_params::index_of(id).unwrap();
+                say!(con, "{name}: {id} = {}{}", PARAMS[i].format(v), PARAMS[i].unit);
+            }
+            Err(e) => say!(con, "{e}"),
+        },
+        ("set", _) => say!(con, "usage: set cutoff 800"),
+        ("params", _) => {
+            say!(con, "track {name}:");
+            print_params(con, Some(params));
+        }
+        ("preset", [preset]) => match project::load_preset(params, preset) {
+            Ok(warnings) => {
+                for w in warnings {
+                    say!(con, "preset {preset}: {w}");
+                }
+                say!(con, "{name}: preset {preset}");
+            }
+            Err(e) => say!(con, "{e}"),
+        },
+        ("preset", _) => say!(con, "usage: preset moog-bass"),
+        ("save", [file]) => {
+            let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("preset");
+            match std::fs::write(file, params.to_preset(stem)) {
+                Ok(()) => say!(con, "saved {name}'s sound to {file}"),
+                Err(e) => say!(con, "cannot save {file}: {e}"),
+            }
+        }
+        ("save", _) => say!(con, "usage: save my.preset"),
+        _ => {}
+    }
+}
+
+pub fn print_lineup(con: &Console, session: &Session) {
+    for (i, t) in session.tracks.iter().enumerate() {
+        let sound = match (&t.params, &t.spec.preset) {
+            (Some(_), Some(p)) => format!(", {}", Path::new(p).file_name().map_or(p.clone(), |f| f.to_string_lossy().into())),
+            _ => String::new(),
+        };
+        say!(con, 
+            "track {}: {} ({}{sound}), {}",
+            i + 1,
+            t.spec.name,
+            t.instrument_name,
+            clip_text(&t.spec.clip, t.clip_beats)
+        );
+    }
+}
+
+pub fn export_text(file: &Path, r: &export::Report, s: &Settings) -> String {
+    let mut text = format!("wrote {} ({}", file.display(), r.format.name());
+    match r.format {
+        export::Format::Wav => text += &format!(", {}", bits_text(s.bits.unwrap_or(24))),
+        export::Format::Flac => text += &format!(", {}", bits_text(s.bits.unwrap_or(24).min(24))),
+        export::Format::Mp3 => text += ", 320 kbit/s",
+        export::Format::Midi => {}
+    }
+    text += &format!(", {:.1} s", r.seconds);
+    if r.tail_seconds > 0.0 {
+        text += &format!(" + {:.1} s tail", r.tail_seconds);
+    }
+    if let Some(p) = r.peak_db {
+        text += &format!(", peak {p:.1} dBFS");
+    }
+    text += &format!("): {}", r.tracks.join(", "));
+    for w in &r.warnings {
+        text += &format!("\n  {w}");
+    }
+    text
+}
+
+pub fn bits_text(bits: u16) -> String {
+    if bits == 32 { "32-bit float".into() } else { format!("{bits}-bit") }
+}
+
+pub fn print_status(con: &Console, handle: &EngineHandle, session: &Session) {
+    let s = handle.status();
+    let beats = s.position_beats();
+    let bar = (beats / 4.0).floor() as u64 + 1;
+    let beat = (beats % 4.0).floor() as u64 + 1;
+    let selected = session
+        .tracks
+        .get(handle.mixer().selected())
+        .map_or("none".to_string(), |t| t.spec.name.clone());
+    say!(con, 
+        "{}  {:.1} bpm  bar {bar} beat {beat}  keyboard: {selected}{}",
+        if s.is_playing() { "playing" } else { "stopped" },
+        s.tempo(),
+        match s.dropped_events() {
+            0 => String::new(),
+            n => format!("  dropped events: {n}"),
+        }
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grids_and_take_names() {
+        assert_eq!(parse_grid("1/16"), Some(0.25));
+        assert_eq!(parse_grid("1/8"), Some(0.5));
+        assert_eq!(parse_grid("3/16"), Some(0.75));
+        assert_eq!(parse_grid("16"), None);
+        assert_eq!(parse_grid("0/4"), None);
+
+        let dir = std::env::temp_dir().join(format!("mini-daw-takes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = take_file(&dir, "lead synth");
+        assert_eq!(first.file_name().unwrap(), "lead-synth-take1.mid");
+        std::fs::write(&first, b"").unwrap();
+        assert_eq!(take_file(&dir, "lead synth").file_name().unwrap(), "lead-synth-take2.mid");
+    }
+
+    #[cfg(feature = "builtin-synth")]
+    #[test]
+    fn commands_reach_the_mixer_and_answer_in_the_console() {
+        use crate::engine::Engine;
+        use crate::project::ProjectSpec;
+        use crate::transport::Transport;
+
+        let spec = ProjectSpec::demo();
+        let (graph, mut session) = project::build(&spec, 48_000.0, 256).unwrap();
+        let (_engine, mut handle) = Engine::new(graph, Transport::new(48_000.0, session.tempo));
+        let mut studio = Studio::new(48_000, std::env::temp_dir());
+        let con = studio.console.clone();
+        let mut run = |line: &str| command(line, &mut session, &mut handle, &mut studio);
+
+        assert!(matches!(run("t 128"), Outcome::Send(Command::SetTempo(t)) if t == 128.0));
+        assert!(matches!(run("p"), Outcome::Send(Command::Play)));
+        assert!(matches!(run("q"), Outcome::Quit));
+        con.drain();
+
+        run("vol 2 -6");
+        run("mute bass");
+        run("fx 1 add eq");
+        run("nonsense");
+        let lines = con.drain();
+        assert!(lines.iter().any(|l| l.contains("-6.0 dB")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("mute on")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("unknown command")), "{lines:?}");
+        assert!(con.drain().is_empty());
+
+        let mixer = handle.mixer();
+        assert_eq!(mixer.tracks()[1].volume_db(), -6.0);
+        assert!(mixer.tracks()[0].is_muted());
+        assert_eq!(mixer.tracks()[0].fx().slots()[0].kind(), Some(FxKind::Eq));
+    }
+}
