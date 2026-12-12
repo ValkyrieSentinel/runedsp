@@ -189,6 +189,57 @@ impl Sequence {
         Ok(parts)
     }
 
+    /// Turns what was played live into a clip. `events` are (song beat,
+    /// message) as they came in between `start` and `end`. The clip is made
+    /// of whole `unit`s (pass the song's loop length, so the take stays in
+    /// step with the other clips when it loops, or 4 for bars): it starts at
+    /// the unit where the take started and runs to the end of the unit `end`
+    /// falls in (at least one). Notes still held at the end are ended there. With
+    /// `grid` (in beats, 0.25 for sixteenths) each note's start is moved to
+    /// the nearest grid line and its end moves with it, so lengths are kept.
+    pub fn from_take(events: &[SeqEvent], start: f64, end: f64, unit: f64, grid: Option<f64>) -> Self {
+        let unit = if unit.is_finite() && unit > 0.0 { unit } else { 4.0 };
+        let origin = (start / unit).floor().max(0.0) * unit;
+        let length = (((end - origin) / unit).ceil() * unit).max(unit);
+        let mut out: Vec<SeqEvent> = Vec::with_capacity(events.len());
+        // per channel and key: index of the open note on in `out`, and how far
+        // its start moved
+        let mut open: Vec<(u8, u8, f64)> = Vec::new();
+        for e in events {
+            let mut beat = e.beat - origin;
+            if !beat.is_finite() || beat < 0.0 || beat >= length {
+                continue;
+            }
+            let ch = e.data[0] & 0x0F;
+            let ev = MidiEvent::new(0, e.data);
+            if let Some((key, _)) = ev.as_note_on() {
+                let mut shift = 0.0;
+                if let Some(g) = grid.filter(|g| *g > 0.0) {
+                    let snapped = ((beat / g).round() * g).min(length - g);
+                    shift = snapped - beat;
+                    beat = snapped.max(0.0);
+                }
+                open.retain(|(c, k, _)| !(*c == ch && *k == key));
+                open.push((ch, key, shift));
+            } else if let Some(key) = ev.as_note_off() {
+                if let Some(i) = open.iter().position(|(c, k, _)| *c == ch && *k == key) {
+                    let (_, _, shift) = open.swap_remove(i);
+                    beat = (beat + shift).clamp(0.0, length);
+                } else {
+                    continue; // its note on came before the take
+                }
+            }
+            out.push(SeqEvent { beat, data: e.data });
+        }
+        for (ch, key, _) in open {
+            out.push(SeqEvent {
+                beat: length,
+                data: [0x80 | ch, key, 0],
+            });
+        }
+        Self::new(out, length)
+    }
+
     pub fn length_beats(&self) -> f64 {
         self.length_beats
     }
@@ -282,6 +333,11 @@ impl SmfData {
                     {
                         tempo = Some(60_000_000.0 / us_per_beat.as_int() as f64);
                     }
+                    // a file we wrote ends its tracks at the clip's end, so
+                    // silence at the end of a clip is kept
+                    TrackEventKind::Meta(MetaMessage::EndOfTrack) => {
+                        last_beat = last_beat.max(beat);
+                    }
                     TrackEventKind::Meta(MetaMessage::TrackName(raw)) if name.is_none() => {
                         let n = String::from_utf8_lossy(raw).trim().to_string();
                         if !n.is_empty() {
@@ -328,6 +384,12 @@ impl Sequencer {
 
     pub fn sequence(&self) -> &Sequence {
         &self.sequence
+    }
+
+    /// Puts `other` in place of the clip and hands back the old one in
+    /// `other`, without allocating. Release the notes first.
+    pub fn swap_sequence(&mut self, other: &mut Sequence) {
+        std::mem::swap(&mut self.sequence, other);
     }
 
     pub fn has_active_notes(&self) -> bool {
@@ -603,6 +665,49 @@ mod tests {
             .unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].name, "Lead");
+    }
+
+    #[test]
+    fn a_take_becomes_whole_bars_from_where_it_started() {
+        // started in bar 2 (beat 5.2), stopped at beat 10: bars 2 and 3
+        let take = [
+            ev(5.0, [0x80, 59, 0]),   // off of a note held before the take
+            ev(5.3, [0x90, 60, 100]),
+            ev(5.9, [0x80, 60, 0]),
+            ev(9.6, [0x91, 64, 90]),  // still held when the take stops
+        ];
+        let clip = Sequence::from_take(&take, 5.2, 10.0, 4.0, None);
+        assert_eq!(clip.length_beats(), 8.0);
+        let e = clip.events();
+        assert_eq!(e.len(), 4);
+        assert!((e[0].beat - 1.3).abs() < 1e-9 && e[0].data == [0x90, 60, 100]);
+        assert!((e[1].beat - 1.9).abs() < 1e-9);
+        assert!((e[2].beat - 5.6).abs() < 1e-9 && e[2].data == [0x91, 64, 90]);
+        assert_eq!(e[3].data, [0x81, 64, 0]); // ended at the clip's end
+        assert!(e[3].beat < 8.0);
+    }
+
+    #[test]
+    fn a_take_is_quantized_keeping_note_lengths() {
+        let take = [
+            ev(0.27, [0x90, 60, 100]),
+            ev(0.57, [0x80, 60, 0]),
+            ev(3.95, [0x90, 62, 100]), // rounds to the next bar: kept inside
+            ev(3.99, [0x80, 62, 0]),
+        ];
+        let clip = Sequence::from_take(&take, 0.0, 2.0, 4.0, Some(0.25));
+        assert_eq!(clip.length_beats(), 4.0);
+        let e = clip.events();
+        assert!((e[0].beat - 0.25).abs() < 1e-9);
+        assert!((e[1].beat - 0.55).abs() < 1e-9);
+        assert!((e[2].beat - 3.75).abs() < 1e-9);
+        assert!((e[3].beat - 3.79).abs() < 1e-9);
+        // an empty take is one empty bar
+        assert_eq!(Sequence::from_take(&[], 3.0, 3.5, 4.0, None).length_beats(), 4.0);
+        // in an eight-beat song, a take from beat 9 to 13 is beats 8 to 16
+        let clip = Sequence::from_take(&[ev(9.0, [0x90, 60, 1]), ev(9.5, [0x80, 60, 0])], 9.0, 13.0, 8.0, None);
+        assert_eq!(clip.length_beats(), 8.0);
+        assert_eq!(clip.events()[0].beat, 1.0);
     }
 
     #[test]

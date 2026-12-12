@@ -31,7 +31,13 @@ What it does:
   node.
 - **JACK output**: stereo out plus a MIDI input. The keyboard plays the
   selected track live on top of the clips.
-- **Offline render**: the same engine renders to a WAV file without JACK.
+- **Recording**: `rec` records what you play on the keyboard into the
+  selected track's clip, optionally moved to a grid, and saves it as a MIDI
+  file next to the project.
+- **Export**: the song, or one track, to WAV (16, 24 or 32-bit float),
+  FLAC, MP3 (320 kbit/s, optional build feature) or MIDI (one MIDI track per
+  track, with names and tempo). The reverb and delay ring out at the end.
+  Works from the command line without JACK, or while playing.
 
 ## Build and run
 
@@ -53,8 +59,13 @@ cargo build --release -p mini-daw
 ./target/release/mini-daw --midi song.mid --save-project song.daw
 ./target/release/mini-daw --project song.daw --connect --play
 
-# render to a file, no JACK needed
-./target/release/mini-daw --project song.daw --render song.wav --seconds 16
+# export, no JACK needed: the format comes from the file name
+./target/release/mini-daw --project song.daw --render song.wav --render song.mid --loops 2
+./target/release/mini-daw --project song.daw --render bass.flac --track bass
+
+# MP3 export needs LAME, compiled in with a feature (see below)
+cargo build --release -p mini-daw --features mp3
+./target/release/mini-daw --project song.daw --render song.mp3
 
 # host the plugin build instead of the built-in synth, on every track
 cargo build --release -p runedsp
@@ -65,7 +76,9 @@ Options: `--preset NAME|FILE` gives every track that sound (`init`,
 `moog-bass`, `pluck`, `pad`, or a file saved with `save`), `--list-params`
 lists every synth parameter, `--tempo 128` sets the tempo, `--no-sequence`
 gives one empty track to play live, `--test-tone` uses a plain sine.
-`--help` lists everything.
+For export: `--loops N` (passes of the longest clip, default 1), `--bars N`,
+`--seconds N` (exact, no tail), `--no-tail`, `--bits 16|24|32` (default 24),
+`--sample-rate HZ`, `--track N|NAME`. `--help` lists everything.
 
 While it runs on JACK, type a command and press Enter:
 
@@ -88,11 +101,23 @@ While it runs on JACK, type a command and press Enter:
 | `fx 2 1 bypass` / `fx 2 1 remove` | switch the effect off and on / empty the slot |
 | `meter` | peak levels since the last look |
 | `save-project song.daw` | save the song with the mixer and every sound |
+| `rec` | record what you play into the selected track (starts playback if stopped) |
+| `rec stop` / `rec stop 1/16` | keep the take as the track's clip / with notes moved to a 1/16 grid (keeps their lengths) |
+| `rec cancel` | drop the take |
+| `export song.wav` | export the song as it is now: `.wav`, `.flac`, `.mp3` or `.mid`; playback goes on |
+| `export bass.mid bass loops 4` | only one track, four passes; also `bars 8`, `bits 16`, `notail` |
 | `set cutoff 800` | change a synth parameter on the selected track (`set filter_type ladder`) |
 | `params` | the selected track's parameters |
 | `preset pad` / `presets` | load a preset / list the built-in ones |
 | `save my.preset` | save the selected track's sound |
 | `q` | quit |
+
+A take keeps the notes where you played them in the song: the clip runs in
+whole passes of the song's loop (the longest other clip), from the pass the
+take started in, so it loops in step with the other tracks. It is saved as
+`TRACK-take1.mid` (then `take2`, ...) in the project's folder (or the current
+folder for a song that has no project file yet), and the track's `clip` points
+at it, so `save-project` keeps it.
 
 Connect a MIDI keyboard to `mini-daw:midi_in` in qjackctl to play along.
 Knobs on the keyboard move the synth through MIDI CC: 1 morph, 7 gain,
@@ -151,7 +176,11 @@ ladder_resonance = 2.2
 Builds without parts:
 `--no-default-features --features jack` (no Zig needed, plugin or test tone
 only), `--no-default-features --features builtin-synth` (offline rendering
-only, no JACK).
+only, no JACK). `--features mp3` adds MP3 export through LAME
+(`mp3lame-encoder`); it compiles LAME's C code, so it needs a C compiler.
+LAME is LGPL-3.0: fine to use, but if you hand out a binary built with it,
+the LGPL asks you to let people relink it with their own LAME. FLAC uses
+`flacenc` (pure Rust, Apache-2.0).
 
 ## Layout
 
@@ -170,6 +199,8 @@ only, no JACK).
 | `src/clap_host.rs` | CLAP library, plugin instance, audio-thread processor |
 | `src/jack_backend.rs` | JACK client and process callback |
 | `src/offline.rs` | render to memory and WAV |
+| `src/export.rs` | export to WAV, FLAC, MP3 and MIDI, with the tail |
+| `src/midi_out.rs` | clips to a MIDI file |
 | `src/main.rs` | command line |
 
 ## Real-time rules

@@ -2,7 +2,7 @@
 //!
 //! - `graph`: tracks (instrument, clip, channel strip) summed into the master
 //! - `mixer`: volume, pan, mute, solo, sends and meters, shared lock-free
-//! - `fx`: insert effects (EQ) on tracks and the master, and the shared reverb
+//! - `fx`: insert effects (EQ, compressor, delay) on tracks and the master, and the shared reverb
 //! - `transport`: play/stop/locate and the musical clock
 //! - `sequence`: looped MIDI clips (demo or MIDI file) and their sequencer
 //! - `project`: a song as text: tracks, instruments, clips, mixer settings
@@ -12,6 +12,8 @@
 //! - `engine`: the audio-thread loop tying these together, controlled through
 //!   a lock-free command queue
 //! - `jack_backend` / `offline`: where the audio goes, JACK or a WAV file
+//! - `export`: the song (or one track) to WAV, FLAC, MP3 or MIDI
+//! - `midi_out`: clips to a MIDI file
 //!
 //! Real-time rule for everything called from `Engine::process`: no
 //! allocation, no locks, no I/O. Buffers are sized up front.
@@ -21,10 +23,12 @@ pub mod builtin_synth;
 pub mod clap_host;
 pub mod engine;
 pub mod event;
+pub mod export;
 pub mod fx;
 pub mod graph;
 #[cfg(feature = "jack")]
 pub mod jack_backend;
+pub mod midi_out;
 pub mod mixer;
 pub mod offline;
 pub mod project;

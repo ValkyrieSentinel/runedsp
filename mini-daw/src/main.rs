@@ -6,18 +6,20 @@
 //!     mini-daw --midi song.mid --connect --play
 //! A saved project:
 //!     mini-daw --project song.daw --play
-//! Render to a file, no JACK needed:
-//!     mini-daw --render out.wav --seconds 8
+//! Export to a file, no JACK needed (WAV, FLAC, MP3 or MIDI):
+//!     mini-daw --render song.wav --render song.mid --loops 2
 
 use std::path::{Path, PathBuf};
 
 use mini_daw::clap_host::ClapLibrary;
 use mini_daw::engine::{Command, Engine, EngineHandle};
+use mini_daw::export::{self, Length, Settings};
+use mini_daw::midi_out::{self, MidiPart};
+use mini_daw::sequence::{SeqEvent, Sequence};
 #[cfg(feature = "jack")]
 use mini_daw::jack_backend;
 use mini_daw::fx::{FxChainControls, FxKind, REVERB_PARAMS};
 use mini_daw::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
-use mini_daw::offline;
 use mini_daw::project::{self, ClipSpec, InstrumentSpec, ProjectSpec, Session, TrackSpec};
 use mini_daw::synth_params::{BUILTIN_PRESETS, CC_MAP, PARAMS, ParamKind, SynthParams};
 use mini_daw::transport::Transport;
@@ -25,7 +27,7 @@ use mini_daw::transport::Transport;
 const USAGE: &str = "\
 mini-daw: a small DAW around RuneDSP. Tracks, each with an instrument (RuneDSP
 built in, or a CLAP plugin) and a looped MIDI clip, go through a mixer to
-JACK (or to a WAV file). A MIDI keyboard plays the selected track live.
+JACK (or to a file). A MIDI keyboard plays the selected track live.
 
 USAGE:
     mini-daw [OPTIONS]
@@ -49,9 +51,18 @@ RUNNING:
     --tempo BPM         Tempo (default: the project's or MIDI file's, else 120)
     --play              Start the transport right away
     --connect           Connect outputs to the system playback ports
-    --render FILE.wav   Render offline instead of running on JACK
-    --seconds N         Length of the offline render (default 8)
-    --sample-rate HZ    Sample rate of the offline render (default 48000)
+
+EXPORT (no JACK needed; give --render more than once for several files):
+    --render FILE       Export the song: FILE.wav, .flac, .mp3 or .mid
+                        (MP3 needs a build with --features mp3)
+    --track N|NAME      Only this track (with its reverb send)
+    --loops N           Length in passes of the longest clip (default 1)
+    --bars N            Length in 4/4 bars
+    --seconds N         Exact length in seconds, no tail
+    --no-tail           Stop at the end of the song; by default the reverb
+                        and delay ring out until they are quiet
+    --bits N            16, 24 (default) or 32 (float, WAV only)
+    --sample-rate HZ    Sample rate (default 48000)
     -h, --help          This help
 
 KEYS (JACK mode, type and press Enter):
@@ -77,6 +88,16 @@ KEYS (JACK mode, type and press Enter):
     fx 2 1 remove      empty slot 1
     meter              peak levels since the last look
     save-project F     save the song with the mixer and every sound
+  recording and export:
+    rec                record what you play into the selected track's clip
+                       (starts playback if it is stopped)
+    rec stop           keep the take: it becomes the clip, whole bars from
+                       the bar it started in, saved as a MIDI file next to
+                       the project (rec stop 1/16: notes moved to the grid)
+    rec cancel         drop the take
+    export F           export the song now: F.wav, .flac, .mp3 or .mid
+                       (export F 2: track 2 only; export F loops 4,
+                       export F bars 8, export F bits 16, export F notail)
   built-in synth on the selected track:
     set cutoff 800     change a parameter (`params` lists them all)
     params             show every parameter and its value
@@ -103,9 +124,21 @@ struct Options {
     tempo: Option<f64>,
     play: bool,
     connect: bool,
-    render: Option<PathBuf>,
-    seconds: f64,
+    render: Vec<PathBuf>,
+    seconds: Option<f64>,
+    loops: Option<f64>,
+    bars: Option<f64>,
+    bits: Option<u16>,
+    track: Option<String>,
+    no_tail: bool,
     sample_rate: u32,
+}
+
+fn number(v: String, name: &str) -> Result<f64, String> {
+    v.parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .ok_or_else(|| format!("{name} needs a number above 0"))
 }
 
 /// Turns a path typed on the command line into an absolute one, so it still
@@ -130,8 +163,13 @@ fn parse_args() -> Result<Options, String> {
         tempo: None,
         play: false,
         connect: false,
-        render: None,
-        seconds: 8.0,
+        render: Vec::new(),
+        seconds: None,
+        loops: None,
+        bars: None,
+        bits: None,
+        track: None,
+        no_tail: false,
         sample_rate: 48_000,
     };
     let mut args = std::env::args().skip(1);
@@ -168,12 +206,13 @@ fn parse_args() -> Result<Options, String> {
             }
             "--play" => o.play = true,
             "--connect" => o.connect = true,
-            "--render" => o.render = Some(value("--render")?.into()),
-            "--seconds" => {
-                o.seconds = value("--seconds")?
-                    .parse()
-                    .map_err(|_| "--seconds needs a number")?
-            }
+            "--render" | "--export" => o.render.push(absolute(value("--render")?)),
+            "--seconds" => o.seconds = Some(number(value("--seconds")?, "--seconds")?),
+            "--loops" => o.loops = Some(number(value("--loops")?, "--loops")?),
+            "--bars" => o.bars = Some(number(value("--bars")?, "--bars")?),
+            "--bits" => o.bits = Some(number(value("--bits")?, "--bits")? as u16),
+            "--track" => o.track = Some(value("--track")?),
+            "--no-tail" => o.no_tail = true,
             "--sample-rate" => {
                 o.sample_rate = value("--sample-rate")?
                     .parse()
@@ -246,6 +285,7 @@ fn project_spec(o: &Options) -> Result<ProjectSpec, String> {
     Ok(spec)
 }
 
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
 fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<(Engine, EngineHandle, Session), String> {
     let (graph, session) = project::build(spec, sample_rate, max_frames)?;
     for w in &session.warnings {
@@ -376,11 +416,19 @@ enum Outcome {
 /// Handles one typed line. Everything here runs on the control thread and
 /// reaches the engine only through atomics and the command queue.
 #[cfg_attr(not(feature = "jack"), allow(dead_code))]
-fn command(line: &str, session: &Session, handle: &EngineHandle) -> Outcome {
+fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
     let words: Vec<&str> = line.split_whitespace().collect();
     let Some((&cmd, args)) = words.split_first() else {
         return Outcome::Status;
     };
+    match cmd {
+        "rec" | "record" => return rec_command(args, session, handle, studio),
+        "export" => {
+            export_command(args, session, handle, studio);
+            return Outcome::Done;
+        }
+        _ => {}
+    }
     let mixer = handle.mixer();
     let tempo = handle.status().tempo();
 
@@ -523,6 +571,231 @@ fn command(line: &str, session: &Session, handle: &EngineHandle) -> Outcome {
             Outcome::Done
         }
     }
+}
+
+/// The control side of recording and export while JACK runs.
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+struct Studio {
+    sample_rate: u32,
+    /// Where takes are saved: the project's folder, or the current one.
+    dir: PathBuf,
+    take: Option<Take>,
+    incoming: Vec<SeqEvent>,
+}
+
+/// A recording in progress.
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+struct Take {
+    track: usize,
+    /// Song position when it started, in beats.
+    start: f64,
+    events: Vec<SeqEvent>,
+}
+
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+impl Studio {
+    /// Collects what the engine recorded and frees clips it is done with.
+    /// Call often: the engine's queue is finite.
+    fn poll(&mut self, handle: &mut EngineHandle) {
+        self.incoming.clear();
+        handle.take_recorded(&mut self.incoming);
+        if let Some(t) = &mut self.take {
+            t.events.append(&mut self.incoming);
+        }
+        handle.free_old_clips();
+    }
+}
+
+/// `1/16` as a length in beats (0.25).
+fn parse_grid(text: &str) -> Option<f64> {
+    let (n, d) = text.split_once('/')?;
+    let (n, d) = (n.parse::<f64>().ok()?, d.parse::<f64>().ok()?);
+    (n > 0.0 && d > 0.0).then(|| 4.0 * n / d)
+}
+
+/// A free name for a take: `bass-take1.mid`, `bass-take2.mid`, ...
+fn take_file(dir: &Path, track: &str) -> PathBuf {
+    let name: String = track
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let name = if name.is_empty() { "track".to_string() } else { name };
+    (1..)
+        .map(|n| dir.join(format!("{name}-take{n}.mid")))
+        .find(|p| !p.exists())
+        .expect("some name is free")
+}
+
+/// `rec`, `rec stop [1/16]`, `rec cancel`.
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
+    use std::time::Duration;
+    match args {
+        [] => {
+            if studio.take.is_some() {
+                println!("already recording: `rec stop` keeps the take, `rec cancel` drops it");
+                return Outcome::Done;
+            }
+            let track = handle.mixer().selected();
+            let Some(t) = session.tracks.get(track) else {
+                println!("no track selected, use `sel 1`");
+                return Outcome::Done;
+            };
+            let name = t.spec.name.clone();
+            studio.poll(handle);
+            if handle.send(Command::Record(true)).is_err() {
+                println!("engine busy, try again");
+                return Outcome::Done;
+            }
+            let start = handle.status().position_beats();
+            if !handle.status().is_playing() {
+                let _ = handle.send(Command::Play);
+            }
+            studio.take = Some(Take { track, start, events: Vec::new() });
+            println!(
+                "recording {name} from bar {}: play now. `rec stop` keeps it, `rec cancel` drops it",
+                (start / 4.0).floor() as u64 + 1
+            );
+            Outcome::Done
+        }
+        ["stop", rest @ ..] => {
+            let grid = match rest {
+                [] => None,
+                [g] => match parse_grid(g) {
+                    Some(g) => Some(g),
+                    None => {
+                        println!("usage: rec stop 1/16  (or 1/8, 1/4; nothing for no grid)");
+                        return Outcome::Done;
+                    }
+                },
+                _ => {
+                    println!("usage: rec stop 1/16");
+                    return Outcome::Done;
+                }
+            };
+            studio.poll(handle);
+            let Some(mut take) = studio.take.take() else {
+                println!("not recording, `rec` starts");
+                return Outcome::Done;
+            };
+            while handle.send(Command::Record(false)).is_err() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // let the engine finish the block that may still be recording
+            std::thread::sleep(Duration::from_millis(50));
+            handle.take_recorded(&mut take.events);
+            let end = handle.status().position_beats();
+            let notes = take.events.iter().filter(|e| e.data[0] & 0xF0 == 0x90 && e.data[2] > 0).count();
+            if notes == 0 {
+                println!("nothing was played, the clip stays as it was");
+                return Outcome::Done;
+            }
+            // the song's loop: the take loops in step with the other clips
+            let unit = session
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != take.track)
+                .map(|(_, t)| t.clip_beats)
+                .fold(4.0, f64::max);
+            let clip = Sequence::from_take(&take.events, take.start, end, unit, grid);
+            let name = session.tracks[take.track].spec.name.clone();
+            let file = take_file(&studio.dir, &name);
+            let bytes = midi_out::write_smf(
+                &[MidiPart { name: &name, clip: &clip }],
+                handle.status().tempo(),
+                clip.length_beats(),
+            );
+            if let Err(e) = std::fs::write(&file, bytes) {
+                println!("cannot save the take to {}: {e}", file.display());
+                return Outcome::Done;
+            }
+            let beats = clip.length_beats();
+            let t = &mut session.tracks[take.track];
+            t.spec.clip = ClipSpec::Midi { path: file.clone(), part: None };
+            t.clip_beats = beats;
+            if handle.set_clip(take.track, clip).is_err() {
+                println!("engine busy; the take is saved in {}", file.display());
+                return Outcome::Done;
+            }
+            println!(
+                "{name}: the take is its clip now ({} bars, {notes} notes{}), saved as {}. \
+                 `save-project` keeps it in the song",
+                trim(beats / 4.0),
+                if grid.is_some() { ", on the grid" } else { "" },
+                file.display()
+            );
+            Outcome::Done
+        }
+        ["cancel"] => {
+            if studio.take.take().is_none() {
+                println!("not recording");
+            } else {
+                let _ = handle.send(Command::Record(false));
+                println!("take dropped, the clip stays as it was");
+            }
+            Outcome::Done
+        }
+        _ => {
+            println!("usage: rec, rec stop, rec stop 1/16, rec cancel");
+            Outcome::Done
+        }
+    }
+}
+
+/// `export song.wav`, `export bass.mid 1`, `export song.mp3 loops 4 bits 16`.
+/// The song is exported as it is now, by a second engine on another thread,
+/// so playback goes on.
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, studio: &Studio) {
+    const USAGE: &str = "usage: export song.wav  (or .flac .mp3 .mid; then optionally a track, \
+                         loops N, bars N, bits 16|24|32, notail)";
+    let Some((file, rest)) = args.split_first() else {
+        println!("{USAGE}");
+        return;
+    };
+    let mut settings = Settings { sample_rate: studio.sample_rate, ..Settings::default() };
+    let mut i = 0;
+    while i < rest.len() {
+        let value = rest.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        match (rest[i], value) {
+            ("loops", Some(v)) => settings.length = Length::Loops(v),
+            ("bars", Some(v)) => settings.length = Length::Bars(v),
+            ("bits", Some(v)) => settings.bits = Some(v as u16),
+            ("notail", _) => {
+                settings.tail = false;
+                i += 1;
+                continue;
+            }
+            (which, _) if settings.track.is_none() => match session.find(which) {
+                Some(t) => {
+                    settings.track = Some(t);
+                    i += 1;
+                    continue;
+                }
+                None => {
+                    println!("no track {which:?}; {USAGE}");
+                    return;
+                }
+            },
+            _ => {
+                println!("{USAGE}");
+                return;
+            }
+        }
+        i += 2;
+    }
+    if let Err(e) = export::Format::from_path(Path::new(file)) {
+        println!("{e}");
+        return;
+    }
+    let file = absolute(file);
+    let spec = session.snapshot(handle.mixer(), handle.status().tempo());
+    println!("exporting {}...", file.display());
+    std::thread::spawn(move || match export::export(&spec, &file, &settings) {
+        Ok(report) => println!("{}", export_text(&file, &report, &settings)),
+        Err(e) => println!("export failed: {e}"),
+    });
 }
 
 /// `reverb`, `reverb decay 3`, `reverb return -2`.
@@ -710,6 +983,7 @@ fn list_plugins(o: &Options) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
 fn print_lineup(session: &Session) {
     for (i, t) in session.tracks.iter().enumerate() {
         let sound = match (&t.params, &t.spec.preset) {
@@ -726,31 +1000,63 @@ fn print_lineup(session: &Session) {
     }
 }
 
-fn run_offline(o: &Options, out: &Path, spec: &ProjectSpec) -> Result<(), String> {
-    const BLOCK: usize = 256;
-    let sr = o.sample_rate;
-    let (mut engine, mut handle, session) = build(spec, sr as f64, BLOCK)?;
-    print_lineup(&session);
-    handle
-        .send(Command::Play)
-        .map_err(|_| "command queue full")?;
-
-    let frames = (o.seconds.max(0.0) * sr as f64) as usize;
-    let (l, r) = offline::render(&mut engine, frames, BLOCK);
-
-    // this thread is the audio thread here, so it runs the shutdown block too
-    handle
-        .send(Command::Shutdown)
-        .map_err(|_| "command queue full")?;
-    let (mut sl, mut sr_) = ([0.0f32; 1], [0.0f32; 1]);
-    engine.process(&[], &mut sl, &mut sr_);
-    drop(engine);
-
-    offline::write_wav(out, sr, &l, &r)?;
-    println!("wrote {} ({:.1} s), peaks:", out.display(), o.seconds);
-    print_meters(&session, handle.mixer());
-    drop(session);
+fn run_offline(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
+    let track = match &o.track {
+        Some(which) => Some(find_track(spec, which).ok_or_else(|| format!("no track {which:?}"))?),
+        None => None,
+    };
+    let length = match (o.seconds, o.bars, o.loops) {
+        (Some(s), _, _) => Length::Seconds(s),
+        (None, Some(b), _) => Length::Bars(b),
+        (None, None, Some(l)) => Length::Loops(l),
+        _ => Length::Loops(1.0),
+    };
+    let settings = Settings {
+        sample_rate: o.sample_rate,
+        bits: o.bits,
+        length,
+        tail: !o.no_tail && o.seconds.is_none(),
+        track,
+    };
+    for file in &o.render {
+        let report = export::export(spec, file, &settings)?;
+        println!("{}", export_text(file, &report, &settings));
+    }
     Ok(())
+}
+
+/// A track of a spec by number (from 1) or name.
+fn find_track(spec: &ProjectSpec, which: &str) -> Option<usize> {
+    if let Ok(n) = which.parse::<usize>() {
+        return (n >= 1 && n <= spec.tracks.len()).then(|| n - 1);
+    }
+    spec.tracks.iter().position(|t| t.name == which)
+}
+
+fn export_text(file: &Path, r: &export::Report, s: &Settings) -> String {
+    let mut text = format!("wrote {} ({}", file.display(), r.format.name());
+    match r.format {
+        export::Format::Wav => text += &format!(", {}", bits_text(s.bits.unwrap_or(24))),
+        export::Format::Flac => text += &format!(", {}", bits_text(s.bits.unwrap_or(24).min(24))),
+        export::Format::Mp3 => text += ", 320 kbit/s",
+        export::Format::Midi => {}
+    }
+    text += &format!(", {:.1} s", r.seconds);
+    if r.tail_seconds > 0.0 {
+        text += &format!(" + {:.1} s tail", r.tail_seconds);
+    }
+    if let Some(p) = r.peak_db {
+        text += &format!(", peak {p:.1} dBFS");
+    }
+    text += &format!("): {}", r.tracks.join(", "));
+    for w in &r.warnings {
+        text += &format!("\n  {w}");
+    }
+    text
+}
+
+fn bits_text(bits: u16) -> String {
+    if bits == 32 { "32-bit float".into() } else { format!("{bits}-bit") }
 }
 
 #[cfg(feature = "jack")]
@@ -783,7 +1089,16 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
 
     let (client, sr, buffer_size) = jack_backend::open()?;
     println!("JACK: {sr} Hz, {buffer_size} frames per block");
-    let (engine, mut handle, session) = build(spec, sr as f64, buffer_size.max(1))?;
+    let (engine, mut handle, mut session) = build(spec, sr as f64, buffer_size.max(1))?;
+    let mut studio = Studio {
+        sample_rate: sr,
+        dir: match &o.project {
+            Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| ".".into()),
+            None => std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        },
+        take: None,
+        incoming: Vec::with_capacity(4096),
+    };
     print_lineup(&session);
     let running = jack_backend::start(client, engine, o.connect)?;
     println!(
@@ -818,6 +1133,7 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
     });
 
     while !quit.load(Ordering::SeqCst) {
+        studio.poll(&mut handle);
         for t in &session.tracks {
             if let Some(inst) = &t.clap
                 && inst.poll_main_thread()
@@ -826,7 +1142,7 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
             }
         }
         match rx.recv_timeout(Duration::from_millis(15)) {
-            Ok(line) => match command(&line, &session, &handle) {
+            Ok(line) => match command(&line, &mut session, &mut handle, &mut studio) {
                 Outcome::Quit => break,
                 Outcome::Done => {}
                 Outcome::Status => print_status(&handle, &session),
@@ -877,16 +1193,37 @@ fn main() {
             println!("saved {} ({} tracks)", file.display(), spec.tracks.len());
             return Ok(());
         }
-        match &o.render {
-            Some(out) => run_offline(&o, out, &spec),
-            #[cfg(feature = "jack")]
-            None => run_jack(&o, &spec),
-            #[cfg(not(feature = "jack"))]
-            None => Err("built without JACK support, use --render FILE.wav".into()),
+        if !o.render.is_empty() {
+            return run_offline(&o, &spec);
         }
+        #[cfg(feature = "jack")]
+        return run_jack(&o, &spec);
+        #[cfg(not(feature = "jack"))]
+        Err("built without JACK support, use --render FILE.wav".into())
     })();
     if let Err(e) = result {
         eprintln!("mini-daw: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grids_and_take_names() {
+        assert_eq!(parse_grid("1/16"), Some(0.25));
+        assert_eq!(parse_grid("1/8"), Some(0.5));
+        assert_eq!(parse_grid("3/16"), Some(0.75));
+        assert_eq!(parse_grid("16"), None);
+        assert_eq!(parse_grid("0/4"), None);
+
+        let dir = std::env::temp_dir().join(format!("mini-daw-takes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = take_file(&dir, "lead synth");
+        assert_eq!(first.file_name().unwrap(), "lead-synth-take1.mid");
+        std::fs::write(&first, b"").unwrap();
+        assert_eq!(take_file(&dir, "lead synth").file_name().unwrap(), "lead-synth-take2.mid");
     }
 }

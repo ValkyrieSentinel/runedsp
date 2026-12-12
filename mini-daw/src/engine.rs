@@ -5,6 +5,10 @@
 //! mixer) and advances the clock. The control side talks to it only through
 //! a lock-free ring buffer (commands in) and atomics (status and mixer out),
 //! so the audio thread never waits on a lock.
+//!
+//! Two more lock-free queues carry clips: recorded notes go out to the
+//! control side while a take is running, and new clips come in (the old clip
+//! goes back out, so it is freed off the audio thread).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,10 +16,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::event::MidiEvent;
 use crate::graph::{BlockInfo, Graph};
 use crate::mixer::Mixer;
+use crate::sequence::{SeqEvent, Sequence};
 use crate::transport::Transport;
 
 pub use crate::graph::EVENT_CAPACITY;
 const COMMAND_CAPACITY: usize = 256;
+/// Recorded events the control side has not collected yet.
+const RECORD_CAPACITY: usize = 8192;
+const CLIP_CAPACITY: usize = 16;
+
+/// A new clip for a track, on its way to the audio thread (or the old clip
+/// on its way back).
+pub struct ClipSwap {
+    pub track: usize,
+    pub clip: Box<Sequence>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
@@ -24,6 +39,10 @@ pub enum Command {
     /// Back to the start of the song.
     Rewind,
     SetTempo(f64),
+    /// Start or stop sending live MIDI, with its song position, to the
+    /// control side (see `EngineHandle::take_recorded`). Only what comes in
+    /// while the transport plays is recorded.
+    Record(bool),
     /// Stops processing for good. The engine releases notes and shuts its
     /// nodes down on the audio thread, then outputs silence.
     Shutdown,
@@ -65,6 +84,9 @@ impl EngineStatus {
 /// The control side's end: send commands, read status.
 pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
+    recorded: rtrb::Consumer<SeqEvent>,
+    clips: rtrb::Producer<ClipSwap>,
+    old_clips: rtrb::Consumer<ClipSwap>,
     status: Arc<EngineStatus>,
     mixer: Arc<Mixer>,
 }
@@ -79,6 +101,28 @@ impl EngineHandle {
 
     pub fn status(&self) -> &Arc<EngineStatus> {
         &self.status
+    }
+
+    /// Moves what was recorded since the last call into `out`, in order.
+    /// Beats are song positions.
+    pub fn take_recorded(&mut self, out: &mut Vec<SeqEvent>) {
+        while let Ok(e) = self.recorded.pop() {
+            out.push(e);
+        }
+    }
+
+    /// Gives a track a new clip from the next block on. Fails (handing the
+    /// clip back) only if the queue is full. Frees old clips that came back.
+    pub fn set_clip(&mut self, track: usize, clip: Sequence) -> Result<(), Sequence> {
+        self.free_old_clips();
+        self.clips
+            .push(ClipSwap { track, clip: Box::new(clip) })
+            .map_err(|rtrb::PushError::Full(c)| *c.clip)
+    }
+
+    /// Drops the clips the audio thread has finished with.
+    pub fn free_old_clips(&mut self) {
+        while self.old_clips.pop().is_ok() {}
     }
 
     /// Faders, pans, mutes, solos, meters and which track the keyboard plays.
@@ -111,6 +155,10 @@ pub struct Engine {
     graph: Graph,
     transport: Transport,
     commands: rtrb::Consumer<Command>,
+    recorded: rtrb::Producer<SeqEvent>,
+    recording: bool,
+    clips: rtrb::Consumer<ClipSwap>,
+    old_clips: rtrb::Producer<ClipSwap>,
     status: Arc<EngineStatus>,
     steady_time: u64,
     shut_down: bool,
@@ -120,12 +168,19 @@ impl Engine {
     /// Builds the engine and its control handle. Call before audio starts.
     pub fn new(mut graph: Graph, transport: Transport) -> (Engine, EngineHandle) {
         let (producer, consumer) = rtrb::RingBuffer::new(COMMAND_CAPACITY);
+        let (rec_tx, rec_rx) = rtrb::RingBuffer::new(RECORD_CAPACITY);
+        let (clip_tx, clip_rx) = rtrb::RingBuffer::new(CLIP_CAPACITY);
+        let (old_tx, old_rx) = rtrb::RingBuffer::new(CLIP_CAPACITY);
         let status = Arc::new(EngineStatus::default());
         let mixer = graph.freeze();
         let engine = Engine {
             graph,
             transport,
             commands: consumer,
+            recorded: rec_tx,
+            recording: false,
+            clips: clip_rx,
+            old_clips: old_tx,
             status: status.clone(),
             steady_time: 0,
             shut_down: false,
@@ -135,6 +190,9 @@ impl Engine {
             engine,
             EngineHandle {
                 commands: producer,
+                recorded: rec_rx,
+                clips: clip_tx,
+                old_clips: old_rx,
                 status,
                 mixer,
             },
@@ -193,7 +251,25 @@ impl Engine {
             return;
         }
 
+        while let Ok(mut swap) = self.clips.pop() {
+            self.graph.swap_clip(swap.track, &mut swap.clip);
+            if let Err(rtrb::PushError::Full(old)) = self.old_clips.push(swap) {
+                // nobody is collecting: leak it rather than free it here
+                std::mem::forget(old);
+            }
+        }
+
         self.graph.route_live(live, live_base, frames);
+
+        if self.recording && self.transport.is_playing() {
+            let pos = self.transport.position_beats();
+            let bps = self.transport.beats_per_sample();
+            for ev in live {
+                let beat = pos + ev.offset.saturating_sub(live_base) as f64 * bps;
+                // a full queue drops the event; the control side drains often
+                let _ = self.recorded.push(SeqEvent { beat, data: ev.data });
+            }
+        }
 
         if self.transport.is_playing() {
             let (b0, b1) = self.transport.block_range(frames);
@@ -221,6 +297,7 @@ impl Engine {
                 self.transport.locate(0.0);
             }
             Command::SetTempo(bpm) => self.transport.set_tempo(bpm),
+            Command::Record(on) => self.recording = on,
             Command::Shutdown => {
                 if !self.shut_down {
                     self.transport.stop();
@@ -376,6 +453,44 @@ mod tests {
         assert_eq!(log.last().unwrap().1.as_note_off(), Some(60));
         assert!(down.load(Ordering::SeqCst));
         assert!(h.status().is_stopped());
+    }
+
+    #[test]
+    fn records_live_notes_with_song_positions_then_plays_the_take() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let down = Arc::new(AtomicBool::new(false));
+        let (mut e, mut h) = engine_with(Box::new(Recorder(log.clone(), down.clone())), Sequence::empty());
+        let (mut l, mut r) = (vec![0.0; 1000], vec![0.0; 1000]);
+
+        // not playing yet: heard, but not recorded
+        h.send(Command::Record(true)).unwrap();
+        e.process(&[MidiEvent::note_on(10, 0, 50, 90)], &mut l, &mut r);
+        let mut got = Vec::new();
+        h.take_recorded(&mut got);
+        assert!(got.is_empty());
+
+        h.send(Command::Play).unwrap();
+        e.process(&[], &mut l, &mut r); // beats 0 .. 1000 samples
+        // 500 samples into the next block: 1500 samples = 0.0625 beats in
+        e.process(&[MidiEvent::note_on(500, 0, 60, 100), MidiEvent::note_off(900, 0, 60)], &mut l, &mut r);
+        h.send(Command::Record(false)).unwrap();
+        e.process(&[MidiEvent::note_on(0, 0, 62, 100)], &mut l, &mut r);
+        h.take_recorded(&mut got);
+        assert_eq!(got.len(), 2);
+        assert!((got[0].beat - 1500.0 / 24_000.0).abs() < 1e-9);
+        assert_eq!(got[0].data, [0x90, 60, 100]);
+        assert!((got[1].beat - 1900.0 / 24_000.0).abs() < 1e-9);
+
+        // the take becomes the track's clip and plays from the next block
+        let clip = Sequence::from_take(&got, 0.0, 1.0, 4.0, Some(0.25));
+        h.set_clip(0, clip).unwrap();
+        h.send(Command::Rewind).unwrap();
+        log.lock().unwrap().clear();
+        e.process(&[], &mut l, &mut r);
+        let first = log.lock().unwrap().iter().find(|(_, ev)| ev.as_note_on().is_some()).copied();
+        assert_eq!(first.map(|(_, ev)| ev.data), Some([0x90, 60, 100])); // quantized to beat 0
+        assert_eq!(e.graph.longest_clip_beats(), 4.0);
+        h.free_old_clips();
     }
 
     impl EngineHandle {
