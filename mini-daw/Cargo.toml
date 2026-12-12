@@ -10,6 +10,7 @@ publish = false
 clap-sys = "0.6"
 flacenc = { version = "0.5", default-features = false, features = ["par"] }
 ctrlc = { version = "3", optional = true }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 hound = "3.5"
 jack = { version = "0.14", optional = true }
 libloading = "0.9"
@@ -27,6 +28,9 @@ builtin-synth = []
 # MP3 export through LAME (C code, LGPL-3.0, compiled from source; needs a
 # C compiler). Off by default: cargo build --release -p mini-daw --features mp3
 mp3 = ["dep:mp3lame-encoder"]
+# The window (--gui): egui through OpenGL, on X11 or Wayland. Off by default,
+# so the terminal build stays small: cargo build --release -p mini-daw --features gui
+gui = ["jack", "dep:eframe"]
 
 [dev-dependencies]
 claxon = "0.4"

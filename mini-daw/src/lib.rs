@@ -12,6 +12,9 @@
 //! - `engine`: the audio-thread loop tying these together, controlled through
 //!   a lock-free command queue
 //! - `jack_backend` / `offline`: where the audio goes, JACK or a WAV file
+//! - `control`: the typed commands, recording and export, shared by the
+//!   terminal and the window
+//! - `gui` (feature `gui`): the window
 //! - `export`: the song (or one track) to WAV, FLAC, MP3 or MIDI
 //! - `midi_out`: clips to a MIDI file
 //!
@@ -21,11 +24,14 @@
 #[cfg(feature = "builtin-synth")]
 pub mod builtin_synth;
 pub mod clap_host;
+pub mod control;
 pub mod engine;
 pub mod event;
 pub mod export;
 pub mod fx;
 pub mod graph;
+#[cfg(feature = "gui")]
+pub mod gui;
 #[cfg(feature = "jack")]
 pub mod jack_backend;
 pub mod midi_out;

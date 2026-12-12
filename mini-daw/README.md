@@ -80,6 +80,40 @@ For export: `--loops N` (passes of the longest clip, default 1), `--bars N`,
 `--seconds N` (exact, no tail), `--no-tail`, `--bits 16|24|32` (default 24),
 `--sample-rate HZ`, `--track N|NAME`. `--help` lists everything.
 
+### The window
+
+`--gui` opens a small window in place of the typed commands: the transport
+(play, stop, rewind, record, tempo, the grid for recorded notes), every track
+with its clip, mute, solo, volume, pan and level meter, the reverb return and
+the master. The command line at the bottom takes every command below, and F2
+shows what they answered.
+
+```bash
+cargo build --release -p mini-daw --features gui
+./target/release/mini-daw --gui --connect
+./target/release/mini-daw --project song.daw --gui
+```
+
+It draws through OpenGL on X11 or Wayland and needs no GUI toolkit
+installed. On Gentoo that is `media-libs/mesa` (OpenGL),
+`x11-libs/libxkbcommon`, and for X11 `x11-libs/libX11`, `libXcursor`, `libXi`
+and `libXrandr`, or for Wayland `dev-libs/wayland`; most desktops have them
+already. The default build leaves the window out.
+
+| key | what |
+| --- | --- |
+| Space | play / stop |
+| Home | rewind |
+| R | record on the selected track; R again keeps the take (on the grid), Esc drops it |
+| Up / Down | select a track (the keyboard plays it); a click on a row does too |
+| M / S | mute / solo the selected track |
+| / | type a command |
+| Ctrl+S | save the project (to the file it was opened from) |
+| F2 | show or hide the log |
+| Ctrl+Q | quit |
+
+Double-click a fader for 0 dB, a pan slider for the centre.
+
 While it runs on JACK, type a command and press Enter:
 
 | command | what |
@@ -201,6 +235,8 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/offline.rs` | render to memory and WAV |
 | `src/export.rs` | export to WAV, FLAC, MP3 and MIDI, with the tail |
 | `src/midi_out.rs` | clips to a MIDI file |
+| `src/control.rs` | the typed commands, recording and export, shared by the terminal and the window |
+| `src/gui.rs` | the window (feature `gui`) |
 | `src/main.rs` | command line |
 
 ## Real-time rules
@@ -249,5 +285,6 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
-restart, MIDI output, and a UI. A real-time safety layer (guarding the
+restart, MIDI output, and in the window an arrange view, the effects and a
+piano roll. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.
