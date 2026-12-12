@@ -66,6 +66,7 @@ EXPORT (no JACK needed; give --render more than once for several files):
 
 KEYS (JACK mode, type and press Enter):
     p  play      s  stop      r  rewind      t 128  set tempo
+    goto 5  jump to bar 5
     i  status    q  quit
   tracks and mixer (a track is its number or name; without one, the
   selected track):

@@ -38,6 +38,8 @@ pub enum Command {
     Stop,
     /// Back to the start of the song.
     Rewind,
+    /// To a song position, in beats (negative counts as 0).
+    Locate(f64),
     SetTempo(f64),
     /// Start or stop sending live MIDI, with its song position, to the
     /// control side (see `EngineHandle::take_recorded`). Only what comes in
@@ -296,6 +298,10 @@ impl Engine {
                 self.graph.release_clips();
                 self.transport.locate(0.0);
             }
+            Command::Locate(beats) => {
+                self.graph.release_clips();
+                self.transport.locate(beats);
+            }
             Command::SetTempo(bpm) => self.transport.set_tempo(bpm),
             Command::Record(on) => self.recording = on,
             Command::Shutdown => {
@@ -385,6 +391,18 @@ mod tests {
         assert_eq!(rms(&l), 0.0);
         assert!(!h.status().is_playing());
         assert!(!e.graph.has_active_clip_notes());
+    }
+
+    #[test]
+    fn locate_moves_the_song_position() {
+        let (mut e, mut h) = engine_with(Box::new(TestTone::new(48_000.0)), Sequence::demo());
+        let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);
+        h.send(Command::Locate(8.0)).unwrap();
+        e.process(&[], &mut l, &mut r);
+        assert_eq!(h.status().position_beats(), 8.0); // stopped: stays there
+        h.send(Command::Locate(-3.0)).unwrap();
+        e.process(&[], &mut l, &mut r);
+        assert_eq!(h.status().position_beats(), 0.0);
     }
 
     #[test]

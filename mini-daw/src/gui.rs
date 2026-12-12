@@ -1,5 +1,6 @@
-//! The window: transport, the track list with the mixer's faders and meters,
-//! and a command line that takes the same commands as the terminal.
+//! The window: transport on top, the arrange view (each track's head with
+//! its mixer strip, and its clip looping along a lane under a bar ruler), and
+//! a command line that takes the same commands as the terminal.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
 //! engine exactly as the terminal does: faders, mutes and meters through the
@@ -25,7 +26,8 @@ use eframe::egui::{
 use crate::control::{self, Outcome, Studio, db_text, pan_text};
 use crate::engine::{Command, EngineHandle};
 use crate::mixer::{MAX_VOLUME_DB, Strip, gain_to_db};
-use crate::project::Session;
+use crate::project::{ClipSpec, Session};
+use crate::sequence::Sequence;
 
 /// What the window needs. `stop_audio` stops the audio backend; it runs after
 /// the engine has shut down and before the session (and its plugins) is
@@ -48,7 +50,7 @@ pub fn run(parts: Parts) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(&parts.title)
             .with_app_id("mini-daw")
-            .with_inner_size([980.0, 420.0])
+            .with_inner_size([1100.0, 460.0])
             .with_min_inner_size([640.0, 260.0]),
         ..Default::default()
     };
@@ -57,6 +59,8 @@ pub fn run(parts: Parts) -> Result<(), String> {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
+            // + and - zoom the song, not the whole window
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             Ok(Box::new(App::new(parts)))
         }),
     )
@@ -72,6 +76,10 @@ mod theme {
     pub const ROW: Color32 = Color32::from_rgb(0x1f, 0x21, 0x25);
     pub const ROW_ALT: Color32 = Color32::from_rgb(0x1b, 0x1d, 0x21);
     pub const ROW_SEL: Color32 = Color32::from_rgb(0x29, 0x2b, 0x31);
+    /// The selected track's lane, a shade lighter than the background.
+    pub const LANE_SEL: Color32 = Color32::from_rgb(0x1b, 0x1c, 0x20);
+    /// Beat lines in the lanes; bar lines use LINE.
+    pub const GRID: Color32 = Color32::from_rgb(0x20, 0x22, 0x27);
     pub const LINE: Color32 = Color32::from_rgb(0x2b, 0x2e, 0x35);
     pub const TEXT: Color32 = Color32::from_rgb(0xc9, 0xcb, 0xd1);
     pub const DIM: Color32 = Color32::from_rgb(0x7b, 0x7f, 0x8a);
@@ -204,6 +212,9 @@ struct App {
     tempo: f64,
     /// The tempo box is being dragged or typed in: do not overwrite it.
     tempo_editing: bool,
+    /// What each track's clip looks like in its lane.
+    clips: Vec<ClipView>,
+    view: View,
 }
 
 const LOG_LINES: usize = 300;
@@ -228,11 +239,17 @@ impl App {
             grid: 1,
             tempo,
             tempo_editing: false,
+            clips: Vec::new(),
+            view: View { start: 0.0, ppb: 24.0, follow: true },
         };
+        app.sync_clips();
         for w in std::mem::take(&mut app.session.warnings) {
             app.say(w);
         }
-        app.say("Space play/stop, Home rewind, R record, Up/Down pick a track, M mute, S solo, / command line, F2 log");
+        app.say(
+            "Space play/stop, Home rewind, R record, Up/Down pick a track, M mute, S solo, + - zoom, F follow, \
+             / command line, F2 log",
+        );
         app
     }
 
@@ -325,6 +342,7 @@ impl App {
         }
         if pressed(Key::Home, none) {
             self.send(Command::Rewind);
+            self.view.start = 0.0;
         }
         if pressed(Key::R, none) {
             self.toggle_record(ctx);
@@ -347,6 +365,18 @@ impl App {
         }
         if pressed(Key::Slash, none) {
             self.focus_line = true;
+        }
+        if pressed(Key::F, none) {
+            self.view.follow = !self.view.follow;
+        }
+        // zoom around the playhead if it is in view, else around the left edge
+        let zoom_in = pressed(Key::Plus, none) || pressed(Key::Equals, none) || pressed(Key::Plus, Modifiers::SHIFT);
+        let zoom_out = pressed(Key::Minus, none);
+        if zoom_in || zoom_out {
+            let factor = if zoom_in { 1.5 } else { 1.0 / 1.5 };
+            let pos = self.handle.status().position_beats();
+            let anchor = if pos >= self.view.start { ((pos - self.view.start) as f32) * self.view.ppb } else { 0.0 };
+            self.view.zoom(factor, 0.0, anchor);
         }
     }
 
@@ -448,102 +478,149 @@ impl App {
         });
     }
 
-    fn track_list(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
+    /// Reloads the notes of every clip that changed (a recorded take).
+    fn sync_clips(&mut self) {
+        for (i, t) in self.session.tracks.iter().enumerate() {
+            let stale = self.clips.get(i).is_none_or(|c| c.spec != t.spec.clip || c.beats != t.clip_beats);
+            if stale {
+                let view = ClipView::load(&t.spec.clip, t.clip_beats);
+                if i < self.clips.len() {
+                    self.clips[i] = view;
+                } else {
+                    self.clips.push(view);
+                }
+            }
+        }
+    }
+
+    /// Track heads on the left, their clips along the song on the right,
+    /// a bar ruler on top. Clips loop, so each one repeats along its lane.
+    fn arrange(&mut self, ui: &mut egui::Ui) {
         let mixer = self.handle.mixer().clone();
-        let selected = mixer.selected();
         let status = self.handle.status().clone();
         let pos = status.position_beats();
-        let recording = self.studio.recording();
-        let width = ui.available_width();
-        const ROW_H: f32 = 30.0;
+        let playing = status.is_playing();
+        let selected = mixer.selected();
+        let full = ui.available_rect_before_wrap();
+        let width = full.width();
 
-        header(ui, width);
+        // the ruler: click or drag to move the song position
+        let (ruler_row, _) = ui.allocate_exact_size(vec2(width, RULER_H), Sense::hover());
+        let ruler = Rect::from_min_max(pos2(ruler_row.left() + HEAD_W, ruler_row.top()), ruler_row.max);
+        let lanes_w = ruler.width().max(1.0);
+        if self.view.follow && playing {
+            let x = self.view.x(ruler.left(), pos);
+            if x > ruler.right() - lanes_w * 0.08 || x < ruler.left() {
+                self.view.start = (pos - (lanes_w * 0.1 / self.view.ppb) as f64).max(0.0);
+            }
+        }
+        let corner = Rect::from_min_max(ruler_row.min, pos2(ruler.left(), ruler_row.bottom()));
+        ui.painter().rect_filled(ruler_row, 0.0, theme::PANEL);
+        let mut c = ui.new_child(
+            UiBuilder::new()
+                .max_rect(corner.shrink2(vec2(8.0, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let follow = self.view.follow;
+        if toggle_text(&mut c, "follow", follow).on_hover_text("Keep the playhead in view (F)").clicked() {
+            self.view.follow = !follow;
+        }
+        c.label(egui::RichText::new(zoom_text(self.view.ppb)).small().color(theme::DIM))
+            .on_hover_text("Zoom: Ctrl+wheel or + and -; scroll with Shift+wheel");
+        let r = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
+        if (r.clicked() || r.dragged())
+            && let Some(p) = r.interact_pointer_pos()
+        {
+            let beat = self.view.beat(ruler.left(), p.x).max(0.0);
+            let beat = if ui.input(|i| i.modifiers.shift) { beat } else { beat.round() };
+            self.send(Command::Locate(beat));
+        }
+        paint_ruler(ui.painter(), ruler, &self.view);
+
+        // the wheel over the lanes: Ctrl zooms, sideways (or Shift) scrolls
+        let lanes_col = Rect::from_min_max(pos2(ruler.left(), ruler.top()), full.max);
+        if ui.rect_contains_pointer(lanes_col) {
+            let (zoom, dx, pointer) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.x, i.pointer.hover_pos()));
+            if zoom != 1.0 {
+                let anchor = pointer.map_or(ruler.left(), |p| p.x);
+                self.view.zoom(zoom, ruler.left(), anchor);
+            }
+            if dx != 0.0 {
+                self.view.start = (self.view.start - (dx / self.view.ppb) as f64).max(0.0);
+                self.view.follow = false;
+            }
+        }
+
+        let take = self.studio.recording().zip(self.studio.recording_start());
+        let mut clicked = None;
+        let (session, clips, meters, view) = (&self.session, &self.clips, &self.meters, &self.view);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, t) in self.session.tracks.iter().enumerate() {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, t) in session.tracks.iter().enumerate() {
                 let s = &mixer.tracks()[i];
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
-                let fill = if i == selected {
-                    theme::ROW_SEL
-                } else if i % 2 == 0 {
-                    theme::ROW
-                } else {
-                    theme::ROW_ALT
-                };
-                let p = ui.painter();
-                p.rect_filled(rect, 0.0, fill);
-                let colour = theme::track(i);
-                p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, ROW_H)), 0.0, colour);
-                if i == selected {
-                    p.line_segment(
-                        [rect.left_bottom() + vec2(3.0, -0.5), rect.right_bottom() + vec2(0.0, -0.5)],
-                        Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5)),
-                    );
-                }
+                let (row, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
                 if resp.clicked() {
-                    mixer.select(i);
+                    clicked = Some(i);
                 }
+                let head = Rect::from_min_max(row.min, pos2(row.left() + HEAD_W, row.bottom()));
+                let lane = Rect::from_min_max(pos2(head.right(), row.top()), row.max);
+                let colour = theme::track(i);
+                let sel = i == selected;
+                let p = ui.painter();
+                p.rect_filled(head, 0.0, if sel { theme::ROW_SEL } else { theme::ROW });
+                p.rect_filled(Rect::from_min_size(head.min, vec2(3.0, ROW_H)), 0.0, colour);
+                p.rect_filled(lane, 0.0, if sel { theme::LANE_SEL } else { theme::BG });
+                p.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, theme::LINE));
+                p.line_segment([head.right_top(), head.right_bottom()], Stroke::new(1.0, theme::LINE));
 
-                let mut row = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(rect.shrink2(vec2(8.0, 0.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                let ui = &mut row;
-                cell(ui, COL_NUM, |ui| {
-                    ui.label(egui::RichText::new(format!("{}", i + 1)).color(theme::DIM).monospace());
-                });
-                cell(ui, COL_NAME, |ui| {
-                    if recording == Some(i) {
-                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.0, theme::REC);
-                    }
-                    let name = egui::RichText::new(&t.spec.name);
-                    ui.label(if i == selected { name.strong().color(Color32::WHITE) } else { name });
-                    ui.label(egui::RichText::new(&t.instrument_name).small().color(theme::DIM));
-                });
-                cell(ui, COL_CLIP, |ui| {
-                    clip_box(ui, &control::clip_text(&t.spec.clip, t.clip_beats), t.clip_beats, pos, colour);
-                });
-                cell(ui, COL_MS, |ui| {
-                    if toggle(ui, "M", s.is_muted(), theme::MUTE).on_hover_text("Mute (M)").clicked() {
-                        s.set_mute(!s.is_muted());
-                    }
-                    if toggle(ui, "S", s.is_soloed(), theme::SOLO).on_hover_text("Solo (S)").clicked() {
-                        s.set_solo(!s.is_soloed());
-                    }
-                });
-                cell(ui, COL_VOL, |ui| fader(ui, s, 92.0, "Volume, double-click for 0 dB"));
-                cell(ui, COL_PAN, |ui| pan_knob(ui, s));
-                meter(ui, &self.meters[i], vec2(ui.available_width().clamp(60.0, 160.0), 12.0));
+                let rec = match take {
+                    Some((track, start)) if track == i => Some(start),
+                    _ => None,
+                };
+                if let Some(clip) = clips.get(i) {
+                    paint_lane(&ui.painter_at(lane), lane, view, clip, colour, rec.map(|s| (s, pos)));
+                }
+                track_head(ui, head, i, t, s, &meters[i], sel, rec.is_some());
             }
 
             // the shared reverb's return, under the tracks
-            let n = self.session.tracks.len();
-            let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H - 6.0), Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, theme::BG);
-            let mut row = ui.new_child(
+            let n = session.tracks.len();
+            let (row, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+            let head = Rect::from_min_max(row.min, pos2(row.left() + HEAD_W, row.bottom()));
+            let p = ui.painter();
+            p.rect_filled(head, 0.0, theme::ROW_ALT);
+            p.line_segment([head.right_top(), head.right_bottom()], Stroke::new(1.0, theme::LINE));
+            p.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, theme::LINE));
+            let mut h = ui.new_child(
                 UiBuilder::new()
-                    .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+                    .max_rect(head.shrink2(vec2(10.0, 0.0)))
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            let ui = &mut row;
-            cell(ui, COL_NUM, |_| {});
-            cell(ui, COL_NAME, |ui| {
-                ui.label(egui::RichText::new("reverb return").color(theme::DIM));
-            });
-            cell(ui, COL_CLIP, |_| {});
-            cell(ui, COL_MS, |ui| {
-                let s = mixer.reverb_return();
-                if toggle(ui, "M", s.is_muted(), theme::MUTE).clicked() {
-                    s.set_mute(!s.is_muted());
-                }
-            });
-            cell(ui, COL_VOL, |ui| fader(ui, mixer.reverb_return(), 92.0, "Reverb return, double-click for 0 dB"));
-            cell(ui, COL_PAN, |_| {});
-            meter(ui, &self.meters[n], vec2(ui.available_width().clamp(60.0, 160.0), 12.0));
+            let ret = mixer.reverb_return();
+            h.label(egui::RichText::new("reverb return").color(theme::DIM));
+            h.add_space(8.0);
+            if toggle(&mut h, "M", ret.is_muted(), theme::MUTE).clicked() {
+                ret.set_mute(!ret.is_muted());
+            }
+            fader(&mut h, ret, 70.0, "Reverb return, double-click for 0 dB");
+            h.with_layout(Layout::right_to_left(Align::Center), |h| meter(h, &meters[n], vec2(54.0, 8.0)));
         });
-        let _ = ctx;
+        if let Some(i) = clicked {
+            mixer.select(i);
+        }
+
+        // the playhead, over the ruler and every lane
+        let x = self.view.x(ruler.left(), pos);
+        if x >= ruler.left() && x <= ruler.right() {
+            let p = ui.painter_at(lanes_col);
+            let c = if take.is_some() { theme::REC } else if playing { theme::TEXT } else { theme::ACCENT };
+            p.line_segment([pos2(x, ruler.top()), pos2(x, full.bottom())], Stroke::new(1.0, c));
+            p.add(egui::Shape::convex_polygon(
+                vec![pos2(x - 5.0, ruler.top()), pos2(x + 5.0, ruler.top()), pos2(x, ruler.top() + 6.0)],
+                c,
+                Stroke::NONE,
+            ));
+        }
     }
 
     fn command_line(&mut self, ui: &mut egui::Ui) {
@@ -604,6 +681,7 @@ impl eframe::App for App {
             }
         }
         self.drain_console();
+        self.sync_clips();
         self.update_meters();
         self.keys(&ctx);
 
@@ -619,7 +697,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
-            .show(ui, |ui| self.track_list(ui));
+            .show(ui, |ui| self.arrange(ui));
 
         // redraw often only while something moves
         let busy = self.handle.status().is_playing()
@@ -638,42 +716,247 @@ impl eframe::App for App {
     }
 }
 
-// --- the track list's columns -------------------------------------------------
+// --- the arrange view ---------------------------------------------------------
 
-const COL_NUM: f32 = 20.0;
-const COL_NAME: f32 = 170.0;
-const COL_CLIP: f32 = 210.0;
-const COL_MS: f32 = 48.0;
-const COL_VOL: f32 = 150.0;
-const COL_PAN: f32 = 76.0;
+const HEAD_W: f32 = 330.0;
+const RULER_H: f32 = 22.0;
+const ROW_H: f32 = 48.0;
+const PPB_MIN: f32 = 1.5;
+const PPB_MAX: f32 = 320.0;
 
-fn cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(vec2(width, ui.available_height()), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        add(ui);
-    });
+/// Which part of the song the lanes show.
+struct View {
+    /// The beat at the lanes' left edge.
+    start: f64,
+    /// Pixels per beat.
+    ppb: f32,
+    /// Scroll along with the playhead while playing.
+    follow: bool,
 }
 
-fn header(ui: &mut egui::Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 0.0, theme::PANEL);
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, theme::LINE));
-    let gap = ui.spacing().item_spacing.x;
-    let mut x = rect.left() + 8.0;
-    for (w, label) in [
-        (COL_NUM, "#"),
-        (COL_NAME, "track"),
-        (COL_CLIP, "clip"),
-        (COL_MS, ""),
-        (COL_VOL, "volume"),
-        (COL_PAN, "pan"),
-        (0.0, "level"),
-    ] {
-        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(10.5), theme::DIM);
-        x += w + gap;
+impl View {
+    fn x(&self, left: f32, beat: f64) -> f32 {
+        left + ((beat - self.start) as f32) * self.ppb
     }
+
+    fn beat(&self, left: f32, x: f32) -> f64 {
+        self.start + ((x - left) / self.ppb) as f64
+    }
+
+    /// Zooms by `factor`, keeping the beat under `anchor` (an x) in place.
+    fn zoom(&mut self, factor: f32, left: f32, anchor: f32) {
+        let at = self.beat(left, anchor);
+        self.ppb = (self.ppb * factor).clamp(PPB_MIN, PPB_MAX);
+        self.start = (at - ((anchor - left) / self.ppb) as f64).max(0.0);
+    }
+}
+
+fn zoom_text(ppb: f32) -> String {
+    let bars = 400.0 / (ppb * 4.0);
+    if bars >= 1.5 { format!("{bars:.0} bars / 400 px") } else { format!("{:.1} beats / 100 px", 100.0 / ppb) }
+}
+
+/// A note in a clip, in beats from the clip's start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Note {
+    start: f64,
+    end: f64,
+    key: u8,
+    velocity: u8,
+}
+
+/// A clip's notes: each note on ends at the next note off of the same key on
+/// the same channel; one still on ends with the clip.
+fn notes_of(seq: &Sequence) -> Vec<Note> {
+    let mut open: Vec<(u8, u8, f64, u8)> = Vec::new();
+    let mut notes = Vec::new();
+    for e in seq.events() {
+        let (kind, ch, key, vel) = (e.data[0] & 0xF0, e.data[0] & 0x0F, e.data[1], e.data[2]);
+        if kind == 0x90 && vel > 0 {
+            open.push((ch, key, e.beat, vel));
+        } else if (kind == 0x80 || kind == 0x90)
+            && let Some(at) = open.iter().position(|o| o.0 == ch && o.1 == key)
+        {
+            let (_, key, start, velocity) = open.remove(at);
+            notes.push(Note { start, end: e.beat.max(start), key, velocity });
+        }
+    }
+    let end = seq.length_beats();
+    notes.extend(open.into_iter().map(|(_, key, start, velocity)| Note { start, end, key, velocity }));
+    notes.sort_by(|a, b| a.start.total_cmp(&b.start));
+    notes
+}
+
+/// A clip as the lanes draw it.
+struct ClipView {
+    spec: ClipSpec,
+    beats: f64,
+    name: String,
+    notes: Vec<Note>,
+    /// The key range shown, at least an octave, centred on the notes.
+    low: f32,
+    high: f32,
+}
+
+impl ClipView {
+    fn load(spec: &ClipSpec, beats: f64) -> Self {
+        let notes = spec.load().map(|s| notes_of(&s)).unwrap_or_default();
+        let lo = notes.iter().map(|n| n.key).min().unwrap_or(60) as f32;
+        let hi = notes.iter().map(|n| n.key).max().unwrap_or(60) as f32;
+        let mid = (lo + hi) / 2.0;
+        let half = ((hi - lo) / 2.0).max(6.0) + 1.0;
+        let text = control::clip_text(spec, beats);
+        let name = text.split(" (").next().unwrap_or(&text).to_string();
+        ClipView { spec: spec.clone(), beats, name, notes, low: mid - half, high: mid + half }
+    }
+}
+
+fn bar_step(ppb: f32) -> f64 {
+    // label every bar if a bar is wide enough, else every 2, 4, 8, ... bars
+    let mut step = 1.0;
+    while (step * 4.0) as f32 * ppb < 34.0 {
+        step *= 2.0;
+    }
+    step
+}
+
+fn paint_ruler(p: &egui::Painter, ruler: Rect, view: &View) {
+    let p = p.with_clip_rect(ruler);
+    p.line_segment([ruler.left_bottom(), ruler.right_bottom()], Stroke::new(1.0, theme::LINE));
+    let step = bar_step(view.ppb);
+    let first = (view.start / 4.0 / step).floor() * step;
+    let mut bar = first;
+    while view.x(ruler.left(), bar * 4.0) < ruler.right() {
+        let x = view.x(ruler.left(), bar * 4.0);
+        p.line_segment([pos2(x, ruler.bottom() - 7.0), pos2(x, ruler.bottom())], Stroke::new(1.0, theme::DIM));
+        p.text(pos2(x + 3.0, ruler.center().y - 2.0), Align2::LEFT_CENTER, format!("{}", bar as u64 + 1), FontId::proportional(10.5), theme::DIM);
+        if view.ppb >= 12.0 && step == 1.0 {
+            for b in 1..4 {
+                let x = view.x(ruler.left(), bar * 4.0 + b as f64);
+                p.line_segment([pos2(x, ruler.bottom() - 3.0), pos2(x, ruler.bottom())], Stroke::new(1.0, theme::LINE));
+            }
+        }
+        bar += step;
+    }
+}
+
+/// One lane: the grid, the clip repeated along the song with its notes, and
+/// the take being recorded (`rec`: from, to).
+fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, clip: &ClipView, colour: Color32, rec: Option<(f64, f64)>) {
+    let left = lane.left();
+    let first = view.beat(left, lane.left()).max(0.0);
+    let last = view.beat(left, lane.right());
+
+    // grid: bars, and beats when there is room
+    let step = bar_step(view.ppb) * 4.0;
+    let mut b = (first / step).floor() * step;
+    while b <= last {
+        let x = view.x(left, b);
+        p.line_segment([pos2(x, lane.top()), pos2(x, lane.bottom())], Stroke::new(1.0, theme::LINE));
+        if view.ppb >= 12.0 && step == 4.0 {
+            for k in 1..4 {
+                let x = view.x(left, b + k as f64);
+                p.line_segment([pos2(x, lane.top()), pos2(x, lane.bottom())], Stroke::new(1.0, theme::GRID));
+            }
+        }
+        b += step;
+    }
+
+    if clip.beats > 0.0 && !matches!(clip.spec, ClipSpec::None) {
+        let len = clip.beats;
+        let k0 = (first / len).floor().max(0.0) as u64;
+        let k1 = (last / len).ceil().max(0.0) as u64;
+        for k in k0..k1.min(k0 + 4000) {
+            let start = k as f64 * len;
+            let x0 = view.x(left, start);
+            let x1 = view.x(left, start + len);
+            let block = Rect::from_min_max(pos2(x0 + 1.0, lane.top() + 3.0), pos2(x1 - 1.0, lane.bottom() - 3.0));
+            if block.width() < 1.0 {
+                p.rect_filled(block.expand2(vec2(0.5, 0.0)), 0.0, colour.gamma_multiply(0.3));
+                continue;
+            }
+            p.rect_filled(block, 2.0, colour.gamma_multiply(if k == 0 { 0.2 } else { 0.13 }));
+            p.rect_stroke(block, 2.0, Stroke::new(1.0, colour.gamma_multiply(0.45)), StrokeKind::Inside);
+            let show_name = block.width() > 46.0;
+            if show_name {
+                let galley = p.layout_no_wrap(clip.name.clone(), FontId::proportional(10.0), theme::TEXT);
+                p.with_clip_rect(block.intersect(lane)).galley(block.min + vec2(4.0, 1.0), galley, theme::TEXT);
+            }
+            let area = Rect::from_min_max(
+                pos2(block.left(), block.top() + if show_name { 13.0 } else { 3.0 }),
+                pos2(block.right(), block.bottom() - 3.0),
+            );
+            let range = (clip.high - clip.low).max(1.0);
+            let h = (area.height() / range).clamp(1.5, 4.0);
+            for n in &clip.notes {
+                let nx0 = view.x(left, start + n.start);
+                if nx0 > lane.right() {
+                    break;
+                }
+                let nx1 = view.x(left, start + n.end).max(nx0 + 1.5);
+                if nx1 < lane.left() {
+                    continue;
+                }
+                let t = (n.key as f32 - clip.low) / range;
+                let y = area.bottom() - t * (area.height() - h) - h;
+                let shade = 0.55 + 0.45 * n.velocity as f32 / 127.0;
+                p.rect_filled(
+                    Rect::from_min_max(pos2(nx0, y), pos2(nx1.min(block.right()), y + h)),
+                    0.5,
+                    colour.gamma_multiply(shade),
+                );
+            }
+        }
+    }
+
+    if let Some((from, to)) = rec {
+        let r = Rect::from_min_max(
+            pos2(view.x(left, from), lane.top() + 2.0),
+            pos2(view.x(left, to), lane.bottom() - 2.0),
+        );
+        p.rect_filled(r, 2.0, theme::REC.gamma_multiply(0.18));
+        p.rect_stroke(r, 2.0, Stroke::new(1.0, theme::REC.gamma_multiply(0.7)), StrokeKind::Inside);
+    }
+}
+
+/// A track's head: number, name, instrument, mute, solo on top; volume, pan
+/// and the level below.
+#[allow(clippy::too_many_arguments)]
+fn track_head(
+    ui: &mut egui::Ui,
+    head: Rect,
+    i: usize,
+    t: &crate::project::SessionTrack,
+    s: &Strip,
+    m: &Meter,
+    selected: bool,
+    recording: bool,
+) {
+    let inner = head.shrink2(vec2(10.0, 3.0));
+    let (top, bottom) = inner.split_top_bottom_at_fraction(0.5);
+    let mut u = ui.new_child(UiBuilder::new().max_rect(top).layout(Layout::left_to_right(Align::Center)));
+    u.label(egui::RichText::new(format!("{:>2}", i + 1)).monospace().color(theme::DIM));
+    if recording {
+        let (r, _) = u.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+        u.painter().circle_filled(r.center(), 4.0, theme::REC);
+    }
+    let name = egui::RichText::new(&t.spec.name);
+    u.label(if selected { name.strong().color(Color32::WHITE) } else { name });
+    u.label(egui::RichText::new(&t.instrument_name).small().color(theme::DIM));
+    u.with_layout(Layout::right_to_left(Align::Center), |u| {
+        if toggle(u, "S", s.is_soloed(), theme::SOLO).on_hover_text("Solo (S)").clicked() {
+            s.set_solo(!s.is_soloed());
+        }
+        if toggle(u, "M", s.is_muted(), theme::MUTE).on_hover_text("Mute (M)").clicked() {
+            s.set_mute(!s.is_muted());
+        }
+    });
+    let mut u = ui.new_child(UiBuilder::new().max_rect(bottom).layout(Layout::left_to_right(Align::Center)));
+    u.add_space(22.0);
+    fader(&mut u, s, 70.0, "Volume, double-click for 0 dB");
+    u.add_space(4.0);
+    pan_knob(&mut u, s);
+    u.with_layout(Layout::right_to_left(Align::Center), |u| meter(u, m, vec2(54.0, 8.0)));
 }
 
 // --- small custom widgets -----------------------------------------------------
@@ -737,6 +1020,23 @@ fn toggle(ui: &mut egui::Ui, letter: &str, on: bool, colour: Color32) -> egui::R
     resp
 }
 
+/// A small switch with a word on it, lit in the accent when on.
+fn toggle_text(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(10.5), theme::TEXT);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 10.0, 16.0), Sense::click());
+    let (bg, fg) = if on {
+        (theme::ACCENT.gamma_multiply(0.25), theme::ACCENT)
+    } else if resp.hovered() {
+        (Color32::from_rgb(0x34, 0x37, 0x3f), theme::TEXT)
+    } else {
+        (Color32::from_rgb(0x2a, 0x2c, 0x33), theme::DIM)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, bg);
+    p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), fg);
+    resp
+}
+
 /// A volume fader for a strip, with its value beside it. The slider runs in
 /// dB from -60; dragging to the far left mutes the strip's level entirely.
 fn fader(ui: &mut egui::Ui, strip: &Strip, width: f32, tip: &str) {
@@ -763,35 +1063,6 @@ fn pan_knob(ui: &mut egui::Ui, strip: &Strip) {
     }
     r.on_hover_text("Pan, double-click for centre");
     ui.label(egui::RichText::new(pan_text(strip.pan())).monospace().small().color(theme::DIM));
-}
-
-/// The clip as a coloured box with a line where the loop is now.
-fn clip_box(ui: &mut egui::Ui, text: &str, clip_beats: f64, pos: f64, colour: Color32) {
-    let size = vec2(ui.available_width() - 6.0, 20.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    if clip_beats <= 0.0 {
-        p.rect_stroke(rect, 2.0, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
-        p.text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, "no clip", FontId::proportional(11.0), theme::DIM);
-        return;
-    }
-    p.rect_filled(rect, 2.0, colour.gamma_multiply(0.18));
-    p.rect_stroke(rect, 2.0, Stroke::new(1.0, colour.gamma_multiply(0.5)), StrokeKind::Inside);
-    // bar lines
-    let bars = (clip_beats / 4.0).ceil().max(1.0) as usize;
-    if bars > 1 && bars <= 64 {
-        for b in 1..bars {
-            let x = rect.left() + rect.width() * (b as f32 * 4.0 / clip_beats as f32);
-            p.line_segment([pos2(x, rect.top() + 3.0), pos2(x, rect.bottom() - 3.0)], Stroke::new(1.0, colour.gamma_multiply(0.25)));
-        }
-    }
-    let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(11.0), theme::TEXT);
-    let clip = Rect::from_min_max(rect.min, rect.max - vec2(4.0, 0.0));
-    p.with_clip_rect(clip).galley(rect.left_center() + vec2(6.0, -galley.size().y / 2.0), galley, theme::TEXT);
-    let frac = (pos.rem_euclid(clip_beats) / clip_beats) as f32;
-    let x = rect.left() + rect.width() * frac;
-    p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, colour));
-    resp.on_hover_text(text);
 }
 
 /// A two-bar level meter, -60 to +6 dB, with a 0 dB mark and the held peak.
@@ -828,6 +1099,39 @@ fn meter(ui: &mut egui::Ui, m: &Meter, size: Vec2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note(beat: f64, data: [u8; 3]) -> crate::sequence::SeqEvent {
+        crate::sequence::SeqEvent { beat, data }
+    }
+
+    #[test]
+    fn clip_notes_pair_ons_with_offs() {
+        let seq = Sequence::new(
+            vec![
+                note(0.0, [0x90, 60, 100]),
+                note(0.5, [0x91, 60, 90]), // same key, other channel
+                note(1.0, [0x80, 60, 0]),
+                note(1.0, [0x90, 64, 80]),
+                note(1.5, [0x90, 64, 0]), // note on at velocity 0 ends it
+                note(2.0, [0x90, 67, 70]), // never ended: lasts to the clip end
+            ],
+            4.0,
+        );
+        let n = notes_of(&seq);
+        let spans: Vec<_> = n.iter().map(|n| (n.start, n.end, n.key)).collect();
+        assert_eq!(spans, vec![(0.0, 1.0, 60), (0.5, 4.0, 60), (1.0, 1.5, 64), (2.0, 4.0, 67)]);
+    }
+
+    #[test]
+    fn zoom_keeps_the_beat_under_the_pointer() {
+        let mut v = View { start: 8.0, ppb: 20.0, follow: false };
+        let at = v.beat(100.0, 300.0);
+        v.zoom(2.0, 100.0, 300.0);
+        assert_eq!(v.ppb, 40.0);
+        assert!((v.beat(100.0, 300.0) - at).abs() < 1e-9);
+        v.zoom(1e6, 100.0, 300.0);
+        assert_eq!(v.ppb, PPB_MAX);
+    }
 
     #[test]
     fn meter_scale() {
