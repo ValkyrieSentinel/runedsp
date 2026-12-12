@@ -44,6 +44,15 @@ pub const PolyEngine = struct {
     pub fn setFilterDrive(self: *PolyEngine, drive: f32) void {
         for (&self.voices) |*slot| slot.voice.setFilterDrive(drive);
     }
+    pub fn setFilterType(self: *PolyEngine, filter_type: engine.FilterType) void {
+        for (&self.voices) |*slot| slot.voice.setFilterType(filter_type);
+    }
+    pub fn setLadderResonance(self: *PolyEngine, res: f32) void {
+        for (&self.voices) |*slot| slot.voice.setLadderResonance(res);
+    }
+    pub fn setLadderDrive(self: *PolyEngine, drive: f32) void {
+        for (&self.voices) |*slot| slot.voice.setLadderDrive(drive);
+    }
     pub fn setShaperDrive(self: *PolyEngine, drive: f32) void {
         for (&self.voices) |*slot| slot.voice.setShaperDrive(drive);
     }

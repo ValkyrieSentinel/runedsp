@@ -1,6 +1,7 @@
 const std = @import("std");
 const poly = @import("poly.zig");
 const envelope = @import("envelope.zig");
+const engine = @import("engine.zig");
 
 const c = @cImport({
     @cInclude("stdio.h");
@@ -61,6 +62,21 @@ export fn runedsp_set_resonance(handle: ?*anyopaque, res: f32) void {
 }
 export fn runedsp_set_filter_drive(handle: ?*anyopaque, drive: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setFilterDrive(drive);
+}
+export fn runedsp_set_filter_type(handle: ?*anyopaque, filter_type: u8) void {
+    if (handle) |ptr| {
+        const ft: engine.FilterType = switch (filter_type) {
+            1 => .ladder,
+            else => .svf,
+        };
+        @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setFilterType(ft);
+    }
+}
+export fn runedsp_set_ladder_resonance(handle: ?*anyopaque, res: f32) void {
+    if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setLadderResonance(res);
+}
+export fn runedsp_set_ladder_drive(handle: ?*anyopaque, drive: f32) void {
+    if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setLadderDrive(drive);
 }
 export fn runedsp_set_shaper_drive(handle: ?*anyopaque, drive: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setShaperDrive(drive);
@@ -224,7 +240,10 @@ export fn runedsp_process(handle: ?*anyopaque, output_ptr: [*c]f32, num_floats: 
 
         while (i < num_floats) {
             const remaining_floats = num_floats - i;
-            const frames_to_process = @min(poly.VECTOR_SIZE, remaining_floats / 2);
+            // Explicit usize: @min with the comptime 8 would narrow the result to u4,
+            // and `* 2` below then wraps to 0 in release builds, so `i` never advances
+            // and the audio thread spins forever (DAW freezes).
+            const frames_to_process: usize = @min(poly.VECTOR_SIZE, remaining_floats / 2);
 
             if (frames_to_process == 0) break;
 
