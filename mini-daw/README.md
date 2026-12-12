@@ -14,9 +14,11 @@ What it does:
   one track per part (per MIDI track, or per channel in a single-track file).
 - **Mixer**: volume, pan, mute and solo on every track, a master fader, and
   peak meters. Changes ramp over a block, so nothing clicks.
-- **Effects**: four insert slots on every track and on the master (an EQ for
-  now: low cut, low shelf, mid bell, high shelf), and one shared reverb fed
-  by a post-fader send on each track. Settings glide and switching an effect
+- **Effects**: four insert slots on every track and on the master, with an
+  EQ (low cut, low shelf, mid bell, high shelf), a compressor (soft knee,
+  makeup, parallel mix) and a delay (in step with the song or in ms,
+  ping-pong, filtered echoes), and one shared reverb fed by a post-fader
+  send on each track. Settings glide and switching an effect
   on or off crossfades, so nothing clicks here either.
 - **Projects**: a song is a plain text file (tracks, sounds, clips, mixer);
   `save-project` writes the current state, `--project` opens it.
@@ -81,8 +83,8 @@ While it runs on JACK, type a command and press Enter:
 | `send 2 -12` | track 2's send to the reverb in dB (`send 2 off`) |
 | `reverb` / `reverb decay 3` | the reverb's settings / change one (`reverb return -2`: its return level) |
 | `fx 2` | track 2's effects (`fx master` for the master's) |
-| `fx 2 add eq` | put an EQ in the first free slot |
-| `fx 2 1 low_gain 3` / `fx 2 1` | change / show a setting of the effect in slot 1 |
+| `fx 2 add eq` | put an effect in the first free slot: `eq`, `comp` or `delay` |
+| `fx 2 1 low_gain 3` / `fx 2 1` | change / show a setting of the effect in slot 1 (a compressor also shows its gain reduction) |
 | `fx 2 1 bypass` / `fx 2 1 remove` | switch the effect off and on / empty the slot |
 | `meter` | peak levels since the last look |
 | `save-project song.daw` | save the song with the mixer and every sound |
@@ -120,6 +122,11 @@ fx1 = eq                      # insert effects, fx1 to fx4, run in order
 fx1.lowcut = 40               # lowcut, low_freq, low_gain, mid_freq,
 fx1.mid_gain = -3             # mid_gain, mid_q, high_freq, high_gain
 fx1.bypass = off
+fx2 = comp                    # threshold, ratio, attack, release, knee,
+fx2.threshold = -20           # makeup, mix
+fx3 = delay                   # sync (free, 1/16, 1/8t, 1/8, 1/8., 1/4t,
+fx3.sync = 1/8.               # 1/4, 1/4., 1/2), time (ms, when free),
+fx3.feedback = 0.3            # feedback, mix, pingpong, tone, lowcut
 
 [track keys]
 instrument = plugin
@@ -153,7 +160,7 @@ only, no JACK).
 | `src/engine.rs` | audio-thread loop: commands in, events, graph, clock |
 | `src/graph.rs` | `Node` trait, tracks, mixing into the master, test tone |
 | `src/mixer.rs` | channel strips shared lock-free: volume, pan, mute, solo, sends, meters |
-| `src/fx.rs` | insert slots, the EQ and the shared reverb, with their lock-free settings |
+| `src/fx.rs` | insert slots, the EQ, compressor and delay, the shared reverb, and their lock-free settings |
 | `src/project.rs` | project files, the demo song, building tracks from a project |
 | `src/builtin_synth.rs` | RuneDSP as a graph node, through the Zig engine's C API |
 | `src/synth_params.rs` | parameter table, lock-free parameter values, presets, MIDI CC map |
@@ -186,6 +193,9 @@ is a balance (the centre leaves both sides at full level), because the
 instruments are stereo. Effects follow the same pattern: their settings are
 atomics read once per block, the EQ glides its filters toward new settings,
 and the reverb's delay lines are allocated up front for rates up to 192 kHz.
+Every slot keeps a 2-second delay line (at 48 kHz; shorter echoes at higher
+rates), so putting a delay in a slot never allocates. A delay's time glides
+when the knob or the tempo moves, so it bends rather than clicks.
 The reverb's return stays up when a track is soloed, as in most mixers, so a
 soloed track keeps its space. When the keyboard moves to another track, notes
 still held on the old one are released.
@@ -206,8 +216,7 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 ## Not yet
 
-Audio clips and recording, more effects (delay and compressor are next),
-editing clips,
+Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
 restart, MIDI output, and a UI. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

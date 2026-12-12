@@ -346,7 +346,7 @@ impl Graph {
             t.node.process(info, t.events.as_slice(), l, r);
             let strip = mixer.and_then(|m| m.track(i));
             if let Some(s) = strip {
-                t.fx.process(s.fx(), info.sample_rate, l, r);
+                t.fx.process(s.fx(), info.sample_rate, info.tempo, l, r);
             }
             let target = match strip {
                 Some(s) => s.target_gains(any_solo && !s.is_soloed()),
@@ -384,7 +384,7 @@ impl Graph {
                 master_l[j] += wet_l[j];
                 master_r[j] += wet_r[j];
             }
-            self.master_fx.process(m.master().fx(), info.sample_rate, master_l, master_r);
+            self.master_fx.process(m.master().fx(), info.sample_rate, info.tempo, master_l, master_r);
         }
         let (target, master) = match mixer {
             Some(m) => (m.master().target_gains(false), Some(m.master())),

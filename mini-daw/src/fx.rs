@@ -1,5 +1,5 @@
-//! Effects: insert slots on every track and on the master, and one shared
-//! reverb that the tracks feed through their sends.
+//! Effects: insert slots on every track and on the master (EQ, compressor,
+//! delay), and one shared reverb that the tracks feed through their sends.
 //!
 //! Like the mixer, every effect has a control side (atomics the control
 //! thread writes and the audio thread reads once per block) and an audio
@@ -13,6 +13,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::synth_params::ParamKind;
+
 use crate::synth_params::{ParamSpec, float};
 
 /// Insert slots per track and on the master.
@@ -25,31 +27,45 @@ pub const MAX_FX_PARAMS: usize = 8;
 pub enum FxKind {
     /// Low cut, low shelf, mid bell and high shelf.
     Eq,
+    /// Evens out the level: turns down whatever goes over the threshold.
+    Compressor,
+    /// Echoes, in time with the song or in milliseconds, optionally
+    /// bouncing between left and right.
+    Delay,
 }
 
 impl FxKind {
-    pub const ALL: &'static [FxKind] = &[FxKind::Eq];
+    pub const ALL: &'static [FxKind] = &[FxKind::Eq, FxKind::Compressor, FxKind::Delay];
 
     pub fn id(self) -> &'static str {
         match self {
             FxKind::Eq => "eq",
+            FxKind::Compressor => "comp",
+            FxKind::Delay => "delay",
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             FxKind::Eq => "EQ",
+            FxKind::Compressor => "Compressor",
+            FxKind::Delay => "Delay",
         }
     }
 
     pub fn params(self) -> &'static [ParamSpec] {
         match self {
             FxKind::Eq => EQ_PARAMS,
+            FxKind::Compressor => COMP_PARAMS,
+            FxKind::Delay => DELAY_PARAMS,
         }
     }
 
-    /// By id, case-insensitive.
+    /// By id, case-insensitive (`compressor` works too).
     pub fn from_id(id: &str) -> Result<FxKind, String> {
+        if id.eq_ignore_ascii_case("compressor") {
+            return Ok(FxKind::Compressor);
+        }
         Self::ALL
             .iter()
             .copied()
@@ -63,12 +79,16 @@ impl FxKind {
     fn code(self) -> u32 {
         match self {
             FxKind::Eq => 1,
+            FxKind::Compressor => 2,
+            FxKind::Delay => 3,
         }
     }
 
     fn from_code(code: u32) -> Option<FxKind> {
         match code {
             1 => Some(FxKind::Eq),
+            2 => Some(FxKind::Compressor),
+            3 => Some(FxKind::Delay),
             _ => None,
         }
     }
@@ -83,6 +103,33 @@ pub const EQ_PARAMS: &[ParamSpec] = &[
     float("mid_q", "Mid Width (Q)", 0.3, 8.0, 0.9, 0.5, ""),
     float("high_freq", "High Shelf Freq", 1000.0, 18_000.0, 6000.0, 0.3, " Hz"),
     float("high_gain", "High Shelf Gain", -18.0, 18.0, 0.0, 1.0, " dB"),
+];
+
+pub const COMP_PARAMS: &[ParamSpec] = &[
+    float("threshold", "Threshold", -60.0, 0.0, -18.0, 1.0, " dB"),
+    float("ratio", "Ratio", 1.0, 20.0, 3.0, 0.5, ":1"),
+    float("attack", "Attack", 0.1, 100.0, 10.0, 0.4, " ms"),
+    float("release", "Release", 10.0, 1000.0, 120.0, 0.4, " ms"),
+    float("knee", "Knee", 0.0, 12.0, 6.0, 1.0, " dB"),
+    float("makeup", "Makeup Gain", -12.0, 24.0, 0.0, 1.0, " dB"),
+    float("mix", "Mix (parallel)", 0.0, 1.0, 1.0, 1.0, ""),
+];
+
+/// Delay times in step with the song; `free` uses `time` in milliseconds.
+pub const DELAY_SYNC: &[&str] = &["free", "1/16", "1/8t", "1/8", "1/8.", "1/4t", "1/4", "1/4.", "1/2"];
+/// Each `DELAY_SYNC` choice in beats (quarter notes); 0 for free.
+const SYNC_BEATS: [f64; 9] = [0.0, 0.25, 1.0 / 3.0, 0.5, 0.75, 2.0 / 3.0, 1.0, 1.5, 2.0];
+/// Longest echo, in seconds.
+pub const MAX_DELAY_S: f64 = 2.0;
+
+pub const DELAY_PARAMS: &[ParamSpec] = &[
+    ParamSpec { id: "sync", name: "Sync", min: 0.0, max: 8.0, default: 4.0, skew: 1.0, unit: "", kind: ParamKind::Choice(DELAY_SYNC) },
+    float("time", "Time (when sync is free)", 1.0, 2000.0, 375.0, 0.4, " ms"),
+    float("feedback", "Feedback", 0.0, 0.95, 0.35, 1.0, ""),
+    float("mix", "Echo Level", 0.0, 1.0, 0.25, 1.0, ""),
+    ParamSpec { id: "pingpong", name: "Ping-Pong", min: 0.0, max: 1.0, default: 1.0, skew: 1.0, unit: "", kind: ParamKind::Bool },
+    float("tone", "Echo Tone (high cut)", 500.0, 18_000.0, 5000.0, 0.3, " Hz"),
+    float("lowcut", "Echo Low Cut", 20.0, 1000.0, 120.0, 0.3, " Hz"),
 ];
 
 pub const REVERB_PARAMS: &[ParamSpec] = &[
@@ -157,6 +204,8 @@ pub struct SlotControls {
     kind: AtomicU32,
     bypass: AtomicBool,
     params: ParamBank,
+    /// Most gain reduction since the last look, in dB (compressor).
+    reduction: AtomicU32,
 }
 
 impl Default for SlotControls {
@@ -165,6 +214,7 @@ impl Default for SlotControls {
             kind: AtomicU32::new(0),
             bypass: AtomicBool::new(false),
             params: ParamBank::new(&[]),
+            reduction: AtomicU32::new(0),
         }
     }
 }
@@ -203,6 +253,18 @@ impl SlotControls {
     /// The parameters that differ from the defaults, as (id, text).
     pub fn changed(&self) -> Vec<(String, String)> {
         self.kind().map_or_else(Vec::new, |k| self.params.changed(k.params()))
+    }
+
+    /// The most gain reduction (dB, positive) since the last call, and
+    /// resets it. Only a compressor reports any.
+    pub fn take_reduction(&self) -> f32 {
+        f32::from_bits(self.reduction.swap(0, Ordering::Relaxed))
+    }
+
+    fn note_reduction(&self, db: f32) {
+        if db.is_finite() && db > 0.0 {
+            self.reduction.fetch_max(db.to_bits(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -352,7 +414,7 @@ const SMOOTH_SECONDS: f32 = 0.03;
 const SUB_BLOCK: usize = 32;
 
 /// The four-band EQ.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Eq {
     cur: [f32; 8],
     settled: bool,
@@ -415,16 +477,194 @@ impl Eq {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+/// Smooths a per-block value across the block.
+fn ramp(from: f32, to: f32, n: usize) -> impl Iterator<Item = f32> {
+    let step = (to - from) / n.max(1) as f32;
+    (1..=n).map(move |i| from + step * i as f32)
+}
+
+fn db_to_lin(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// A stereo-linked compressor with a soft knee. The detector follows the
+/// louder side, attack and release smooth the gain reduction in dB.
+#[derive(Default)]
+struct Compressor {
+    /// Current gain reduction in dB (positive).
+    reduction: f32,
+    makeup: f32,
+    mix: f32,
+}
+
+impl Compressor {
+    fn reset(&mut self, p: &[f32; 8]) {
+        self.reduction = 0.0;
+        self.makeup = db_to_lin(p[5]);
+        self.mix = p[6];
+    }
+
+    /// Gain reduction asked for at `level_db`.
+    fn curve(level_db: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
+        let over = level_db - threshold;
+        let slope = 1.0 - 1.0 / ratio;
+        if knee > 0.0 && over.abs() <= knee / 2.0 {
+            slope * (over + knee / 2.0).powi(2) / (2.0 * knee)
+        } else if over > 0.0 {
+            slope * over
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the most gain reduction in the block, in dB.
+    fn process(&mut self, fs: f64, p: &[f32; 8], l: &mut [f32], r: &mut [f32]) -> f32 {
+        let fs = fs as f32;
+        let (threshold, ratio, knee) = (p[0], p[1].max(1.0), p[4]);
+        let attack = 1.0 - (-1.0 / (p[2].max(0.05) * 0.001 * fs)).exp();
+        let release = 1.0 - (-1.0 / (p[3].max(1.0) * 0.001 * fs)).exp();
+        let n = l.len().min(r.len());
+        let makeup = db_to_lin(p[5]);
+        let mut most = 0.0f32;
+        for ((x, y), (g, m)) in l.iter_mut().zip(r.iter_mut()).zip(ramp(self.makeup, makeup, n).zip(ramp(self.mix, p[6], n))) {
+            let peak = x.abs().max(y.abs());
+            let level = if peak > 1e-9 { 20.0 * peak.log10() } else { -180.0 };
+            let want = Self::curve(level, threshold, ratio, knee);
+            let coeff = if want > self.reduction { attack } else { release };
+            self.reduction += (want - self.reduction) * coeff;
+            if self.reduction < 1e-6 {
+                self.reduction = 0.0;
+            }
+            most = most.max(self.reduction);
+            let gain = db_to_lin(-self.reduction) * g;
+            // parallel: the compressed signal blended with the original
+            let k = 1.0 - m + m * gain;
+            *x *= k;
+            *y *= k;
+        }
+        self.makeup = makeup;
+        self.mix = p[6];
+        most
+    }
+}
+
+/// A stereo delay with filtered feedback. In ping-pong the input goes into
+/// the left line and each echo crosses to the other side. The delay time
+/// glides when it changes (from a knob or the tempo), so it never clicks.
+struct Delay {
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    pos: usize,
+    /// Delay in samples, gliding toward the target.
+    time: f32,
+    mix: f32,
+    tone: [f32; 2],
+    lowcut: [Biquad; 1],
+    lowcut_hz: f32,
+}
+
+impl Delay {
+    fn new() -> Self {
+        // sized for 2 s at 48 kHz; at higher rates the longest echo is shorter
+        let len = (MAX_DELAY_S * 48_000.0) as usize + 4;
+        Self {
+            buf_l: vec![0.0; len],
+            buf_r: vec![0.0; len],
+            pos: 0,
+            time: 0.0,
+            mix: 0.0,
+            tone: [0.0; 2],
+            lowcut: [Biquad::default()],
+            lowcut_hz: 0.0,
+        }
+    }
+
+    fn target_samples(p: &[f32; 8], fs: f64, tempo: f64) -> f32 {
+        let sync = (p[0] as usize).min(SYNC_BEATS.len() - 1);
+        let seconds = if sync == 0 || tempo <= 0.0 {
+            p[1] as f64 * 0.001
+        } else {
+            SYNC_BEATS[sync] * 60.0 / tempo
+        };
+        (seconds * fs) as f32
+    }
+
+    fn reset(&mut self, fs: f64, tempo: f64, p: &[f32; 8]) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.pos = 0;
+        self.time = Self::target_samples(p, fs, tempo);
+        self.mix = p[3];
+        self.tone = [0.0; 2];
+        self.lowcut[0].clear();
+        self.lowcut_hz = 0.0;
+    }
+
+    fn process(&mut self, fs: f64, tempo: f64, p: &[f32; 8], l: &mut [f32], r: &mut [f32]) {
+        let len = self.buf_l.len();
+        let target = Self::target_samples(p, fs, tempo).clamp(1.0, (len - 3) as f32);
+        let glide = 1.0 - (-1.0 / (0.05 * fs as f32)).exp();
+        let feedback = p[2].clamp(0.0, 0.95);
+        let pingpong = p[4] >= 0.5;
+        let tone = 1.0 - (-2.0 * std::f32::consts::PI * p[5] / fs as f32).exp();
+        if p[6] != self.lowcut_hz {
+            self.lowcut_hz = p[6];
+            self.lowcut[0].highpass(fs, p[6] as f64, std::f64::consts::FRAC_1_SQRT_2);
+        }
+        let n = l.len().min(r.len());
+        for ((x, y), m) in l.iter_mut().zip(r.iter_mut()).zip(ramp(self.mix, p[3], n)) {
+            self.time += (target - self.time) * glide;
+            let d = self.time;
+            let di = d as usize;
+            let frac = d - di as f32;
+            let at = |buf: &[f32]| {
+                let a = buf[(self.pos + len - di) % len];
+                let b = buf[(self.pos + len - di - 1) % len];
+                a + (b - a) * frac
+            };
+            let (el, er) = (at(&self.buf_l), at(&self.buf_r));
+            // darken and thin out what goes round again
+            self.tone[0] += (el - self.tone[0]) * tone;
+            self.tone[1] += (er - self.tone[1]) * tone;
+            let fl = self.lowcut[0].tick(0, self.tone[0] as f64) as f32 * feedback;
+            let fr = self.lowcut[0].tick(1, self.tone[1] as f64) as f32 * feedback;
+            let (wl, wr) = if pingpong {
+                (0.5 * (*x + *y) + fr, fl)
+            } else {
+                (*x + fl, *y + fr)
+            };
+            self.buf_l[self.pos] = wl;
+            self.buf_r[self.pos] = wr;
+            self.pos = (self.pos + 1) % len;
+            *x += el * m;
+            *y += er * m;
+        }
+        self.mix = p[3];
+        for t in &mut self.tone {
+            if t.abs() < 1e-20 {
+                *t = 0.0;
+            }
+        }
+        self.lowcut[0].flush();
+    }
+}
+
 struct SlotDsp {
     /// The effect running now (it may be fading out while another waits).
     kind: Option<FxKind>,
     /// How much of the effect is heard: 0 dry .. 1 fully on.
     mix: f32,
+    /// The settings used last block. An effect fading out after its slot
+    /// changed keeps these: the slot's settings belong to the next effect.
+    last: [f32; 8],
     eq: Eq,
+    comp: Compressor,
+    delay: Delay,
 }
 
-/// One track's or the master's insert slots, on the audio thread.
+/// One track's or the master's insert slots, on the audio thread. Every
+/// slot keeps the state of each kind of effect, so changing the effect in a
+/// slot never allocates.
 pub(crate) struct FxChain {
     slots: [SlotDsp; FX_SLOTS],
     dry_l: Vec<f32>,
@@ -434,7 +674,14 @@ pub(crate) struct FxChain {
 impl FxChain {
     pub fn new(max_frames: usize) -> Self {
         Self {
-            slots: [SlotDsp::default(); FX_SLOTS],
+            slots: std::array::from_fn(|_| SlotDsp {
+                kind: None,
+                mix: 0.0,
+                last: [0.0; 8],
+                eq: Eq::default(),
+                comp: Compressor::default(),
+                delay: Delay::new(),
+            }),
             dry_l: vec![0.0; max_frames],
             dry_r: vec![0.0; max_frames],
         }
@@ -442,20 +689,26 @@ impl FxChain {
 
     /// Runs the slots in order over the block, in place. Switching an effect
     /// on, off or to another kind crossfades across the block, so it never
-    /// clicks.
-    pub fn process(&mut self, controls: &FxChainControls, fs: f64, l: &mut [f32], r: &mut [f32]) {
+    /// clicks. `tempo` (BPM) times a synced delay.
+    pub fn process(&mut self, controls: &FxChainControls, fs: f64, tempo: f64, l: &mut [f32], r: &mut [f32]) {
         let n = l.len().min(r.len()).min(self.dry_l.len());
         let (l, r) = (&mut l[..n], &mut r[..n]);
         for (dsp, ctl) in self.slots.iter_mut().zip(&controls.slots) {
             let wanted = ctl.kind();
             if dsp.kind != wanted && dsp.mix == 0.0 {
                 dsp.kind = wanted;
-                if let Some(FxKind::Eq) = wanted {
-                    dsp.eq.reset(fs, &ctl.params.read());
+                let p = ctl.params.read();
+                dsp.last = p;
+                match wanted {
+                    Some(FxKind::Eq) => dsp.eq.reset(fs, &p),
+                    Some(FxKind::Compressor) => dsp.comp.reset(&p),
+                    Some(FxKind::Delay) => dsp.delay.reset(fs, tempo, &p),
+                    None => {}
                 }
             }
             let Some(kind) = dsp.kind else { continue };
-            let on = dsp.kind == wanted && !ctl.is_bypassed();
+            let current = dsp.kind == wanted;
+            let on = current && !ctl.is_bypassed();
             let target = if on { 1.0 } else { 0.0 };
             if dsp.mix == 0.0 && target == 0.0 {
                 continue;
@@ -465,14 +718,19 @@ impl FxChain {
                 self.dry_l[..n].copy_from_slice(l);
                 self.dry_r[..n].copy_from_slice(r);
             }
-            // an effect fading out after its slot changed keeps its own
-            // settings: the slot's now belong to the next effect
-            let current = dsp.kind == wanted;
+            if current {
+                dsp.last = ctl.params.read();
+            }
+            let p = dsp.last;
             match kind {
-                FxKind::Eq => {
-                    let p = if current { ctl.params.read() } else { dsp.eq.cur };
-                    dsp.eq.process(fs, &p, l, r)
+                FxKind::Eq => dsp.eq.process(fs, &p, l, r),
+                FxKind::Compressor => {
+                    let most = dsp.comp.process(fs, &p, l, r);
+                    if current {
+                        ctl.note_reduction(most);
+                    }
                 }
+                FxKind::Delay => dsp.delay.process(fs, tempo, &p, l, r),
             }
             if fading {
                 let step = (target - dsp.mix) / n.max(1) as f32;
@@ -688,7 +946,7 @@ mod tests {
         let input = sine(freq, 48_000);
         let (mut l, mut r) = (input.clone(), input.clone());
         for (cl, cr) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
-            chain.process(controls, FS, cl, cr);
+            chain.process(controls, FS, 120.0, cl, cr);
         }
         20.0 * (rms(&l[24_000..]) / rms(&input[24_000..])).log10()
     }
@@ -731,6 +989,8 @@ mod tests {
     #[test]
     fn rejects_unknown_effects_and_parameters() {
         assert!(FxKind::from_id("chorus").is_err());
+        assert_eq!(FxKind::from_id("compressor"), Ok(FxKind::Compressor));
+        assert_eq!(FxKind::from_id("delay"), Ok(FxKind::Delay));
         assert_eq!(FxKind::from_id("EQ"), Ok(FxKind::Eq));
         let c = eq_with(&[]);
         let s = c.slot(0).unwrap();
@@ -763,7 +1023,7 @@ mod tests {
                 500 => s.set_kind(Some(FxKind::Eq)),
                 _ => {}
             }
-            chain.process(&c, FS, cl, cr);
+            chain.process(&c, FS, 120.0, cl, cr);
         }
         // a 200 Hz sine at +18 dB moves at most ~0.1 per sample; a click
         // would jump by far more
@@ -772,6 +1032,134 @@ mod tests {
         assert!(l.iter().all(|v| v.is_finite()));
         // after removing it and putting a fresh one in, the sound is dry again
         assert!((rms(&l[40_000..]) - rms(&input[40_000..])).abs() < 0.01);
+    }
+
+    fn slot_with(kind: FxKind, settings: &[(&str, &str)]) -> FxChainControls {
+        let c = FxChainControls::default();
+        let s = c.slot(0).unwrap();
+        s.set_kind(Some(kind));
+        for (id, v) in settings {
+            s.set_text(id, v).unwrap();
+        }
+        c
+    }
+
+    fn run_chain(c: &FxChainControls, tempo: f64, input: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut chain = FxChain::new(256);
+        let (mut l, mut r) = (input.to_vec(), input.to_vec());
+        for (cl, cr) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+            chain.process(c, FS, tempo, cl, cr);
+        }
+        (l, r)
+    }
+
+    #[test]
+    fn compressor_turns_down_what_goes_over() {
+        // a sine peaking at -6 dBFS, 12 dB over a -18 dB threshold at 4:1:
+        // 9 dB of reduction
+        let hard = [("threshold", "-18"), ("ratio", "4"), ("knee", "0"), ("attack", "1"), ("release", "500")];
+        let c = slot_with(FxKind::Compressor, &hard);
+        let input = sine(200.0, 48_000);
+        let (l, _) = run_chain(&c, 120.0, &input);
+        let db = 20.0 * (rms(&l[24_000..]) / rms(&input[24_000..])).log10();
+        assert!((db + 9.0).abs() < 1.0, "{db} dB");
+        let reduction = c.slot(0).unwrap().take_reduction();
+        assert!((reduction - 9.0).abs() < 1.0, "meter {reduction}");
+        assert_eq!(c.slot(0).unwrap().take_reduction(), 0.0);
+
+        // makeup brings it back up; full parallel mix leaves it alone
+        let c = slot_with(FxKind::Compressor, &[hard.as_slice(), &[("makeup", "9")]].concat());
+        let (l, _) = run_chain(&c, 120.0, &input);
+        assert!((20.0 * (rms(&l[24_000..]) / rms(&input[24_000..])).log10()).abs() < 1.0);
+        let c = slot_with(FxKind::Compressor, &[hard.as_slice(), &[("mix", "0")]].concat());
+        let (l, _) = run_chain(&c, 120.0, &input);
+        assert!(l[24_000..].iter().zip(&input[24_000..]).all(|(a, b)| (a - b).abs() < 1e-5));
+
+        // below the threshold nothing changes
+        let quiet: Vec<f32> = input.iter().map(|x| x * 0.05).collect();
+        let c = slot_with(FxKind::Compressor, &hard);
+        let (l, _) = run_chain(&c, 120.0, &quiet);
+        assert!(l.iter().zip(&quiet).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
+
+    /// Where the biggest echoes land, as sample positions after the impulse.
+    fn echoes(x: &[f32], count: usize) -> Vec<usize> {
+        let mut found: Vec<usize> = Vec::new();
+        let mut idx: Vec<usize> = (1..x.len()).collect();
+        idx.sort_by(|a, b| x[*b].abs().total_cmp(&x[*a].abs()));
+        for i in idx {
+            if found.iter().all(|f| f.abs_diff(i) > 100) {
+                found.push(i);
+            }
+            if found.len() == count {
+                break;
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn delay_follows_the_tempo_and_bounces() {
+        let mut input = vec![0.0f32; 48_000 * 2];
+        input[0] = 1.0;
+        // a quarter note at 120 BPM is half a second
+        let c = slot_with(FxKind::Delay, &[("sync", "1/4"), ("feedback", "0.5"), ("mix", "1"), ("tone", "18000"), ("lowcut", "20")]);
+        let (l, r) = run_chain(&c, 120.0, &input);
+        // ping-pong: first echo left, the next right, then left again
+        let el = echoes(&l, 2);
+        let er = echoes(&r, 1);
+        assert!(el[0].abs_diff(24_000) < 4 && el[1].abs_diff(72_000) < 4, "{el:?}");
+        assert!(er[0].abs_diff(48_000) < 4, "{er:?}");
+        assert!(r[24_000].abs() < 1e-3);
+        // each echo is quieter
+        assert!(r[er[0]].abs() < l[el[0]].abs() && l[el[1]].abs() < r[er[0]].abs());
+
+        // dotted eighth at 100 BPM, and free time in ms, without ping-pong
+        let c = slot_with(FxKind::Delay, &[("sync", "1/8."), ("mix", "1"), ("feedback", "0")]);
+        let (l, r) = run_chain(&c, 100.0, &input);
+        assert!(echoes(&l, 1)[0].abs_diff(21_600) < 4);
+        assert!(r[1000..].iter().all(|v| v.abs() < 1e-3), "only the left gets the first echo");
+        let c = slot_with(FxKind::Delay, &[("sync", "free"), ("time", "100"), ("mix", "1"), ("pingpong", "off")]);
+        let (l, r) = run_chain(&c, 120.0, &input);
+        assert!(echoes(&l, 1)[0].abs_diff(4800) < 4 && echoes(&r, 1)[0].abs_diff(4800) < 4);
+    }
+
+    #[test]
+    fn delay_and_compressor_change_without_clicks() {
+        for kind in [FxKind::Delay, FxKind::Compressor] {
+            let c = slot_with(kind, &[]);
+            let s = c.slot(0).unwrap();
+            let mut chain = FxChain::new(64);
+            let input = sine(200.0, 48_000);
+            let (mut l, mut r) = (input.clone(), input.clone());
+            for (k, (cl, cr)) in l.chunks_mut(64).zip(r.chunks_mut(64)).enumerate() {
+                let tempo = if k < 300 { 120.0 } else { 90.0 };
+                match (kind, k) {
+                    (FxKind::Delay, 100) => s.set_text("time", "50").map(|_| ()).unwrap(),
+                    (FxKind::Delay, 101) => s.set_text("sync", "free").map(|_| ()).unwrap(),
+                    (FxKind::Compressor, 100) => s.set_text("makeup", "12").map(|_| ()).unwrap(),
+                    (_, 200) => s.set_bypass(true),
+                    (_, 250) => s.set_bypass(false),
+                    (_, 500) => s.set_kind(None),
+                    _ => {}
+                }
+                chain.process(&c, FS, tempo, cl, cr);
+            }
+            let worst = max_step(&l).max(max_step(&r));
+            assert!(worst < 0.2, "{kind:?}: jump of {worst}");
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn delay_tail_goes_fully_silent() {
+        let mut input = vec![0.0f32; 48_000 * 60];
+        input[0] = 1.0;
+        let c = slot_with(FxKind::Delay, &[("feedback", "0.9"), ("sync", "1/16")]);
+        let (l, r) = run_chain(&c, 120.0, &input);
+        let tail = 48_000 * 59;
+        assert!(l[tail..].iter().chain(&r[tail..]).all(|v| *v == 0.0 || v.is_normal()));
     }
 
     fn reverb_impulse(decay: &str, seconds: f64) -> (Vec<f32>, Vec<f32>) {

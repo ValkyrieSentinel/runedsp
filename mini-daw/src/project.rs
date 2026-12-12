@@ -142,8 +142,18 @@ impl Default for ProjectSpec {
 
 impl ProjectSpec {
     /// The demo song: bass, arpeggio and pad on the built-in synth.
-    /// With an EQ on every track and the arpeggio and pad in the reverb.
+    /// With an EQ on every track, a compressor on the bass, a delay on the
+    /// arpeggio, and the arpeggio and pad in the reverb.
     pub fn demo() -> Self {
+        // adds an effect in the second slot
+        let with = |mut t: TrackSpec, kind: FxKind, params: &[(&str, &str)]| {
+            t.fx[1] = Some(FxSpec {
+                kind,
+                bypass: false,
+                params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            });
+            t
+        };
         let track = |name: &str, preset: &str, volume_db: f32, pan: f32, send_db: f32, eq: &[(&str, &str)]| TrackSpec {
             preset: Some(preset.to_string()),
             volume_db,
@@ -164,15 +174,23 @@ impl ProjectSpec {
         Self {
             tempo: Some(120.0),
             tracks: vec![
-                track("bass", "moog-bass", 4.0, 0.0, MIN_VOLUME_DB, &[
-                    ("lowcut", "30"),
-                    ("mid_freq", "350"),
-                    ("mid_gain", "-3"),
-                ]),
-                track("arp", "pluck", -4.0, 0.35, -5.0, &[
-                    ("lowcut", "150"),
-                    ("high_gain", "2"),
-                ]),
+                with(
+                    track("bass", "moog-bass", 4.0, 0.0, MIN_VOLUME_DB, &[
+                        ("lowcut", "30"),
+                        ("mid_freq", "350"),
+                        ("mid_gain", "-3"),
+                    ]),
+                    FxKind::Compressor,
+                    &[("threshold", "-18"), ("ratio", "4"), ("attack", "8"), ("release", "150"), ("makeup", "4")],
+                ),
+                with(
+                    track("arp", "pluck", -4.0, 0.35, -5.0, &[
+                        ("lowcut", "150"),
+                        ("high_gain", "2"),
+                    ]),
+                    FxKind::Delay,
+                    &[("sync", "1/8."), ("feedback", "0.35"), ("mix", "0.35"), ("tone", "4000")],
+                ),
                 track("pad", "pad", -6.0, -0.3, -3.0, &[
                     ("lowcut", "200"),
                     ("mid_freq", "500"),
@@ -933,6 +951,11 @@ fx1.lowcut = 80
 fx1.bypass = on
 fx3 = eq
 fx3.mid_gain = -4
+fx4 = delay
+fx4.sync = 1/4
+fx4.pingpong = off
+fx2 = comp
+fx2.ratio = 6
 
 [track dry]
 instrument = test-tone
@@ -952,7 +975,8 @@ send.reverb = off
         let fx1 = keys.fx[0].as_ref().unwrap();
         assert!(fx1.bypass);
         assert_eq!(fx1.params, vec![("lowcut".to_string(), "80".to_string())]);
-        assert!(keys.fx[1].is_none() && keys.fx[2].is_some());
+        assert_eq!(keys.fx[1].as_ref().unwrap().kind, FxKind::Compressor);
+        assert_eq!(keys.fx[3].as_ref().unwrap().params[0], ("sync".to_string(), "1/4".to_string()));
         assert_eq!(p.tracks[1].send_db, MIN_VOLUME_DB);
         assert_eq!(ProjectSpec::parse(&p.to_text(base), base).unwrap().0, p);
     }
@@ -966,6 +990,7 @@ send.reverb = off
             "[track a]\nfx1.lowcut = 40",       // no effect in the slot yet
             "[track a]\nfx1 = eq\nfx1.colour = 2", // no such setting
             "[track a]\nfx1 = eq\nfx1.low_gain = x",
+            "[track a]\nfx1 = delay\nfx1.sync = 1/3",   // not a note value
             "[track a]\nsend.reverb = loud",
             "reverb.decay = long",
             "master.fx1.lowcut = 40",
