@@ -1,7 +1,8 @@
 # mini-daw
 
-A small DAW built around RuneDSP: tracks, a mixer, the synth built in, and a
-command line to drive it. No graphical UI yet.
+A small DAW built around RuneDSP: tracks, a mixer, the synth built in, a
+command line to drive it, and a light window with an arrange view, a piano
+roll, a mixer and the synth's knobs (optional, see [The window](#the-window)).
 
 What it does:
 
@@ -40,6 +41,10 @@ What it does:
   FLAC, MP3 (320 kbit/s, optional build feature) or MIDI (one MIDI track per
   track, with names and tempo). The reverb and delay ring out at the end.
   Works from the command line without JACK, or while playing.
+- **Window** (`--gui`, build feature `gui`): the same DAW drawn in a small
+  window: clips to move, copy and stretch along the song, a piano roll for
+  their notes, the mixer with its effects, the synth as knobs with a keyboard,
+  and dialogs to open, save and export.
 
 ## Build and run
 
@@ -69,6 +74,10 @@ cargo build --release -p mini-daw
 cargo build --release -p mini-daw --features mp3
 ./target/release/mini-daw --project song.daw --render song.mp3
 
+# the window: built with a feature, see "The window" below
+cargo build --release -p mini-daw --features gui
+./target/release/mini-daw --project song.daw --gui
+
 # host the plugin build instead of the built-in synth, on every track
 cargo build --release -p runedsp
 ./target/release/mini-daw --plugin target/release/librunedsp.so --connect --play
@@ -78,7 +87,7 @@ Options: `--preset NAME|FILE` gives every track that sound (`init`,
 `moog-bass`, `pluck`, `pad`, or a file saved with `save`), `--list-params`
 lists every synth parameter, `--tempo 128` sets the tempo, `--no-sequence`
 gives one empty track to play live, `--test-tone` uses a plain sine.
-For export: `--loops N` (passes of the longest clip, default 1), `--bars N`,
+For export: `--loops N` (passes of the song, default 1), `--bars N`,
 `--seconds N` (exact, no tail), `--no-tail`, `--bits 16|24|32` (default 24),
 `--sample-rate HZ`, `--track N|NAME`. `--help` lists everything.
 
@@ -111,6 +120,7 @@ came from stays as it was; Ctrl+S keeps it in the song.
 
 Tab (or the switch on top) goes from page to page: arrange, piano roll,
 mixer, synth.
+
 The mixer page has a column
 per track, then the reverb return and the master, each with its four effect
 slots, reverb send, pan, mute, solo, a fader and a meter. Click an empty slot

@@ -13,6 +13,8 @@ You send it MIDI notes, it gives you sound. Under the hood it's doing SIMD-vecto
 
 I started this because I wanted to understand how synthesizers actually work — not just turn knobs in Serum, but write the math myself. Then it got out of hand and now it's a real plugin.
 
+It also has a small DAW of its own, [mini-daw](mini-daw/README.md), with the synth built in and a light window to make songs in.
+
 ---
 
 ## What works right now
@@ -28,6 +30,7 @@ I started this because I wanted to understand how synthesizers actually work —
 - **Sub-oscillator** (-1 or -2 octaves)
 - **Stereo reverb** with damping
 - **Rust ↔ Zig FFI** via nih-plug
+- **mini-daw**: a small DAW with the synth built in, JACK output, effects, projects and export, and a light window (egui): arrange view with clips, piano roll, mixer, synth knobs and an on-screen keyboard
 
 ---
 
@@ -37,7 +40,7 @@ I started this because I wanted to understand how synthesizers actually work —
 - Reverb is naive (single delay line)
 - No unison/detune
 - No modulation matrix
-- No GUI
+- No GUI for the plugin itself yet (mini-daw has its own window)
 - JACK sometimes hangs
 - Probably memory leaks
 
@@ -59,12 +62,22 @@ cp target/release/librunedsp.so ~/.clap/runedsp.clap
 chmod +x ~/.clap/runedsp.clap
 ```
 
+mini-daw, with its window (needs Zig 0.13 and the JACK dev files; start JACK first):
+
+```bash
+cargo build --release -p mini-daw --features gui
+./target/release/mini-daw --gui --connect
+```
+
+Everything else about it (the terminal commands, the window's pages and keys, export, what it needs on Linux) is in [mini-daw/README.md](mini-daw/README.md).
+
 ---
 
 ## Architecture
 
 ```text
 Reaper → Rust (nih-plug) → Zig (lib.zig) → Zig (poly.zig) → Zig (engine.zig) → Speakers
+mini-daw (window or terminal) → engine thread (JACK) → Zig engine built in, or a CLAP plugin → Speakers
 ```
 
 ---
@@ -75,7 +88,7 @@ Reaper → Rust (nih-plug) → Zig (lib.zig) → Zig (poly.zig) → Zig (engine.
 2. FDN reverb
 3. Unison mode
 4. Modulation matrix
-5. egui GUI
+5. egui GUI for the plugin
 
 ---
 
