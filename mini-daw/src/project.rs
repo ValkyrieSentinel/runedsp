@@ -5,6 +5,10 @@
 //! # mini-daw project
 //! tempo = 120
 //! master = -3
+//! reverb.return = -2            # the shared reverb's return level
+//! reverb.decay = 2.5            # any reverb setting
+//! master.fx1 = eq               # insert effects on the master, fx1 to fx4
+//! master.fx1.high_gain = 1.5
 //!
 //! [track bass]
 //! instrument = runedsp          # runedsp, plugin or test-tone
@@ -15,6 +19,10 @@
 //! mute = off
 //! solo = off
 //! synth.cutoff = 600            # any synth parameter, after the preset
+//! send.reverb = -12             # post-fader send to the reverb, dB or off
+//! fx1 = eq                      # insert effects, fx1 to fx4, in order
+//! fx1.lowcut = 40
+//! fx1.bypass = off
 //!
 //! [track keys]
 //! instrument = plugin
@@ -32,8 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::clap_host::{ClapInstance, ClapLibrary};
+use crate::fx::{FX_SLOTS, FxChainControls, FxKind, REVERB_PARAMS};
 use crate::graph::{Graph, Node, TestTone, TrackSetup};
-use crate::mixer::Mixer;
+use crate::mixer::{MIN_VOLUME_DB, Mixer};
 use crate::sequence::{DEMO_CLIPS, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, SynthParams, builtin_preset};
 
@@ -58,6 +67,18 @@ pub enum ClipSpec {
     Midi { path: PathBuf, part: Option<usize> },
 }
 
+/// An effect in an insert slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FxSpec {
+    pub kind: FxKind,
+    pub bypass: bool,
+    /// Settings that differ from the defaults, as (id, value) text.
+    pub params: Vec<(String, String)>,
+}
+
+/// The insert slots of a track or the master, in order. `None` is empty.
+pub type FxSlots = [Option<FxSpec>; FX_SLOTS];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackSpec {
     pub name: String,
@@ -71,6 +92,9 @@ pub struct TrackSpec {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    /// Send to the reverb in dB; `MIN_VOLUME_DB` is off.
+    pub send_db: f32,
+    pub fx: FxSlots,
 }
 
 impl TrackSpec {
@@ -85,6 +109,8 @@ impl TrackSpec {
             pan: 0.0,
             mute: false,
             solo: false,
+            send_db: MIN_VOLUME_DB,
+            fx: Default::default(),
         }
     }
 }
@@ -94,6 +120,10 @@ pub struct ProjectSpec {
     /// None: take the first MIDI file's tempo, or 120.
     pub tempo: Option<f64>,
     pub master_db: f32,
+    pub master_fx: FxSlots,
+    pub reverb_return_db: f32,
+    /// Reverb settings that differ from the defaults, as (id, value) text.
+    pub reverb: Vec<(String, String)>,
     pub tracks: Vec<TrackSpec>,
 }
 
@@ -102,6 +132,9 @@ impl Default for ProjectSpec {
         Self {
             tempo: None,
             master_db: 0.0,
+            master_fx: Default::default(),
+            reverb_return_db: 0.0,
+            reverb: Vec::new(),
             tracks: Vec::new(),
         }
     }
@@ -109,21 +142,44 @@ impl Default for ProjectSpec {
 
 impl ProjectSpec {
     /// The demo song: bass, arpeggio and pad on the built-in synth.
+    /// With an EQ on every track and the arpeggio and pad in the reverb.
     pub fn demo() -> Self {
-        let track = |name: &str, preset: &str, volume_db: f32, pan: f32| TrackSpec {
+        let track = |name: &str, preset: &str, volume_db: f32, pan: f32, send_db: f32, eq: &[(&str, &str)]| TrackSpec {
             preset: Some(preset.to_string()),
             volume_db,
             pan,
+            send_db,
+            fx: [
+                Some(FxSpec {
+                    kind: FxKind::Eq,
+                    bypass: false,
+                    params: eq.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                }),
+                None,
+                None,
+                None,
+            ],
             ..TrackSpec::new(name, InstrumentSpec::RuneDsp, ClipSpec::Demo(name.to_string()))
         };
         Self {
             tempo: Some(120.0),
-            master_db: 0.0,
             tracks: vec![
-                track("bass", "moog-bass", 5.0, 0.0),
-                track("arp", "pluck", -4.0, 0.35),
-                track("pad", "pad", -6.0, -0.3),
+                track("bass", "moog-bass", 4.0, 0.0, MIN_VOLUME_DB, &[
+                    ("lowcut", "30"),
+                    ("mid_freq", "350"),
+                    ("mid_gain", "-3"),
+                ]),
+                track("arp", "pluck", -4.0, 0.35, -5.0, &[
+                    ("lowcut", "150"),
+                    ("high_gain", "2"),
+                ]),
+                track("pad", "pad", -6.0, -0.3, -3.0, &[
+                    ("lowcut", "200"),
+                    ("mid_freq", "500"),
+                    ("mid_gain", "-2"),
+                ]),
             ],
+            ..Self::default()
         }
     }
 
@@ -174,6 +230,18 @@ impl ProjectSpec {
                         p.tempo = Some(bpm);
                     }
                     "master" => p.master_db = number(value).map_err(at)? as f32,
+                    "reverb.return" => p.reverb_return_db = number(value).map_err(at)? as f32,
+                    k if k.starts_with("reverb.") => {
+                        let id = &k["reverb.".len()..];
+                        match REVERB_PARAMS.iter().find(|s| s.id == id) {
+                            Some(spec) => {
+                                spec.parse(value).map_err(at)?;
+                                p.reverb.push((id.to_string(), value.to_string()));
+                            }
+                            None => warnings.push(at(format!("unknown reverb setting {id:?}"))),
+                        }
+                    }
+                    k if k.starts_with("master.") && parse_fx(&k["master.".len()..], value, &mut p.master_fx).map_err(at)? => {}
                     _ => warnings.push(at(format!("unknown setting {key:?}"))),
                 }
                 continue;
@@ -194,6 +262,14 @@ impl ProjectSpec {
                 "pan" => t.pan = number(value).map_err(at)? as f32,
                 "mute" => t.mute = switch(value).map_err(at)?,
                 "solo" => t.solo = switch(value).map_err(at)?,
+                "send.reverb" => {
+                    t.send_db = if value.eq_ignore_ascii_case("off") {
+                        MIN_VOLUME_DB
+                    } else {
+                        (number(value).map_err(at)? as f32).max(MIN_VOLUME_DB)
+                    }
+                }
+                k if parse_fx(k, value, &mut t.fx).map_err(at)? => {}
                 k if k.starts_with("synth.") => {
                     let id = &k["synth.".len()..];
                     match crate::synth_params::index_of(id) {
@@ -237,6 +313,13 @@ impl ProjectSpec {
             s.push_str(&format!("tempo = {}\n", trim_num(t)));
         }
         s.push_str(&format!("master = {}\n", trim_num(self.master_db as f64)));
+        if self.reverb_return_db != 0.0 {
+            s.push_str(&format!("reverb.return = {}\n", trim_num(self.reverb_return_db as f64)));
+        }
+        for (id, value) in &self.reverb {
+            s.push_str(&format!("reverb.{id} = {value}\n"));
+        }
+        fx_text(&mut s, "master.", &self.master_fx);
         for t in &self.tracks {
             s.push_str(&format!("\n[track {}]\n", t.name));
             match &t.instrument {
@@ -275,6 +358,10 @@ impl ProjectSpec {
             for (id, value) in &t.synth {
                 s.push_str(&format!("synth.{id} = {value}\n"));
             }
+            if t.send_db > MIN_VOLUME_DB {
+                s.push_str(&format!("send.reverb = {}\n", trim_num(t.send_db as f64)));
+            }
+            fx_text(&mut s, "", &t.fx);
         }
         s
     }
@@ -306,11 +393,97 @@ impl ProjectSpec {
             })
             .collect();
         Ok(Self {
-            tempo: None,
-            master_db: 0.0,
             tracks,
+            ..Self::default()
         })
     }
+}
+
+/// Reads `fx1 = eq`, `fx1 = none`, `fx1.bypass = on` or `fx1.low_gain = 3`.
+/// Returns false for keys that are not about effects.
+fn parse_fx(key: &str, value: &str, slots: &mut FxSlots) -> Result<bool, String> {
+    let Some(rest) = key.strip_prefix("fx") else {
+        return Ok(false);
+    };
+    let (num, param) = match rest.split_once('.') {
+        Some((n, p)) => (n, Some(p)),
+        None => (rest, None),
+    };
+    let Ok(n) = num.parse::<usize>() else {
+        return Ok(false);
+    };
+    if !(1..=FX_SLOTS).contains(&n) {
+        return Err(format!("effect slots are fx1 to fx{FX_SLOTS}"));
+    }
+    let slot = &mut slots[n - 1];
+    match param {
+        None if value.eq_ignore_ascii_case("none") => *slot = None,
+        None => {
+            *slot = Some(FxSpec {
+                kind: FxKind::from_id(value)?,
+                bypass: false,
+                params: Vec::new(),
+            })
+        }
+        Some(p) => {
+            let fx = slot
+                .as_mut()
+                .ok_or_else(|| format!("put an effect in the slot (fx{n} = eq) before {key}"))?;
+            if p == "bypass" {
+                fx.bypass = switch(value)?;
+            } else {
+                let spec = fx
+                    .kind
+                    .params()
+                    .iter()
+                    .find(|s| s.id == p)
+                    .ok_or_else(|| format!("{} has no setting {p:?}", fx.kind.id()))?;
+                spec.parse(value)?;
+                fx.params.push((p.to_string(), value.to_string()));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn fx_text(s: &mut String, prefix: &str, slots: &FxSlots) {
+    for (i, slot) in slots.iter().enumerate() {
+        let Some(fx) = slot else { continue };
+        let n = i + 1;
+        s.push_str(&format!("{prefix}fx{n} = {}\n", fx.kind.id()));
+        if fx.bypass {
+            s.push_str(&format!("{prefix}fx{n}.bypass = on\n"));
+        }
+        for (id, value) in &fx.params {
+            s.push_str(&format!("{prefix}fx{n}.{id} = {value}\n"));
+        }
+    }
+}
+
+/// Puts a spec's effects into a strip's slots.
+fn apply_fx(slots: &FxSlots, controls: &FxChainControls) -> Result<(), String> {
+    for (slot, ctl) in slots.iter().zip(controls.slots()) {
+        ctl.set_kind(slot.as_ref().map(|f| f.kind));
+        if let Some(fx) = slot {
+            ctl.set_bypass(fx.bypass);
+            for (id, value) in &fx.params {
+                ctl.set_text(id, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The effects in a strip's slots, as a spec.
+fn read_fx(controls: &FxChainControls) -> FxSlots {
+    std::array::from_fn(|i| {
+        let ctl = &controls.slots()[i];
+        ctl.kind().map(|kind| FxSpec {
+            kind,
+            bypass: ctl.is_bypassed(),
+            params: ctl.changed(),
+        })
+    })
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -477,6 +650,8 @@ impl Session {
                     spec.pan = s.pan();
                     spec.mute = s.is_muted();
                     spec.solo = s.is_soloed();
+                    spec.send_db = s.send_db();
+                    spec.fx = read_fx(s.fx());
                 }
                 if let Some(params) = &t.params {
                     spec.preset = None;
@@ -493,6 +668,9 @@ impl Session {
         ProjectSpec {
             tempo: Some(tempo),
             master_db: mixer.master().volume_db(),
+            master_fx: read_fx(mixer.master().fx()),
+            reverb_return_db: mixer.reverb_return().volume_db(),
+            reverb: mixer.reverb().changed(),
             tracks,
         }
     }
@@ -506,6 +684,11 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
     }
     let mut graph = Graph::new(max_frames);
     graph.set_master_volume_db(spec.master_db);
+    apply_fx(&spec.master_fx, graph.master_strip().fx()).map_err(|e| format!("master: {e}"))?;
+    graph.reverb_return_strip().set_volume_db(spec.reverb_return_db);
+    for (id, value) in &spec.reverb {
+        graph.reverb_controls().set_text(id, value).map_err(|e| format!("reverb: {e}"))?;
+    }
     let mut libs: HashMap<PathBuf, Arc<ClapLibrary>> = HashMap::new();
     let mut warnings = Vec::new();
     let mut file_tempo = None;
@@ -554,7 +737,7 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
                 builtin_node(sample_rate, p.clone(), &t.name, &mut warnings, &mut params)?
             }
         };
-        graph.add_track(TrackSetup {
+        let index = graph.add_track(TrackSetup {
             name: t.name.clone(),
             node,
             clip,
@@ -563,6 +746,9 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
             mute: t.mute,
             solo: t.solo,
         });
+        let strip = graph.track_strip(index).expect("just added");
+        strip.set_send_db(t.send_db);
+        apply_fx(&t.fx, strip.fx()).map_err(|e| format!("track {:?}: {e}", t.name))?;
         tracks.push(SessionTrack {
             spec: t.clone(),
             instrument_name,
@@ -731,6 +917,88 @@ solo = yes
         assert!(snap.tracks[3].solo);
         assert_eq!(snap.tracks[1].pan, 0.35);
         assert_eq!(snap.tracks[2].volume_db, -6.0);
+    }
+
+    const FX_TEXT: &str = "\
+reverb.return = -2
+reverb.decay = 3.5
+master.fx1 = eq
+master.fx1.high_gain = 1.5
+
+[track keys]
+instrument = test-tone
+send.reverb = -12
+fx1 = eq
+fx1.lowcut = 80
+fx1.bypass = on
+fx3 = eq
+fx3.mid_gain = -4
+
+[track dry]
+instrument = test-tone
+send.reverb = off
+";
+
+    #[test]
+    fn effects_sends_and_reverb_round_trip() {
+        let base = Path::new("/");
+        let (p, warnings) = ProjectSpec::parse(FX_TEXT, base).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(p.reverb_return_db, -2.0);
+        assert_eq!(p.reverb, vec![("decay".to_string(), "3.5".to_string())]);
+        assert_eq!(p.master_fx[0].as_ref().unwrap().kind, FxKind::Eq);
+        let keys = &p.tracks[0];
+        assert_eq!(keys.send_db, -12.0);
+        let fx1 = keys.fx[0].as_ref().unwrap();
+        assert!(fx1.bypass);
+        assert_eq!(fx1.params, vec![("lowcut".to_string(), "80".to_string())]);
+        assert!(keys.fx[1].is_none() && keys.fx[2].is_some());
+        assert_eq!(p.tracks[1].send_db, MIN_VOLUME_DB);
+        assert_eq!(ProjectSpec::parse(&p.to_text(base), base).unwrap().0, p);
+    }
+
+    #[test]
+    fn rejects_bad_effects() {
+        let base = Path::new("/");
+        for bad in [
+            "[track a]\nfx5 = eq",              // only four slots
+            "[track a]\nfx1 = flanger",         // no such effect
+            "[track a]\nfx1.lowcut = 40",       // no effect in the slot yet
+            "[track a]\nfx1 = eq\nfx1.colour = 2", // no such setting
+            "[track a]\nfx1 = eq\nfx1.low_gain = x",
+            "[track a]\nsend.reverb = loud",
+            "reverb.decay = long",
+            "master.fx1.lowcut = 40",
+        ] {
+            assert!(ProjectSpec::parse(bad, base).is_err(), "{bad:?} should fail");
+        }
+    }
+
+    #[test]
+    fn builds_effects_and_snapshots_them() {
+        let base = Path::new("/");
+        let (spec, _) = ProjectSpec::parse(FX_TEXT, base).unwrap();
+        let (graph, session) = build(&spec, 48_000.0, 256).unwrap();
+        let (_engine, handle) =
+            crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 120.0));
+        let mixer = handle.mixer();
+        let fx = mixer.track(0).unwrap().fx();
+        assert_eq!(fx.slots()[0].kind(), Some(FxKind::Eq));
+        assert!(fx.slots()[0].is_bypassed());
+        assert_eq!(fx.slots()[0].get(0), 80.0);
+        assert_eq!(mixer.reverb().get(0), 3.5);
+        assert_eq!(mixer.reverb_return().volume_db(), -2.0);
+
+        // the snapshot is the file again, then follows changes
+        assert_eq!(session.snapshot(mixer, 120.0).tracks, spec.tracks);
+        fx.slots()[2].set_kind(None);
+        mixer.track(1).unwrap().set_send_db(-20.0);
+        mixer.reverb().set_text("damp", "4000").unwrap();
+        let snap = session.snapshot(mixer, 120.0);
+        assert!(snap.tracks[0].fx[2].is_none());
+        assert_eq!(snap.tracks[1].send_db, -20.0);
+        assert!(snap.reverb.contains(&("damp".to_string(), "4000".to_string())));
+        assert_eq!(snap.master_fx, spec.master_fx);
     }
 
     #[test]

@@ -15,7 +15,8 @@ use mini_daw::clap_host::ClapLibrary;
 use mini_daw::engine::{Command, Engine, EngineHandle};
 #[cfg(feature = "jack")]
 use mini_daw::jack_backend;
-use mini_daw::mixer::{Mixer, gain_to_db};
+use mini_daw::fx::{FxChainControls, FxKind, REVERB_PARAMS};
+use mini_daw::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
 use mini_daw::offline;
 use mini_daw::project::{self, ClipSpec, InstrumentSpec, ProjectSpec, Session, TrackSpec};
 use mini_daw::synth_params::{BUILTIN_PRESETS, CC_MAP, PARAMS, ParamKind, SynthParams};
@@ -64,6 +65,15 @@ KEYS (JACK mode, type and press Enter):
     pan 2 -0.5         pan from -1 (left) to 1 (right)
     mute 2  solo 2     switch mute or solo on and off
     master -3          master volume in dB
+    send 2 -12         track 2's send to the shared reverb in dB (send 2 off)
+    reverb             the reverb's settings; reverb decay 3, reverb return -2
+  effects (a track is its number, its name or master; slots 1 to 4):
+    fx 2               track 2's effects
+    fx 2 add eq        put an EQ in the first free slot
+    fx 2 1 low_gain 3  change a setting of the effect in slot 1
+    fx 2 1             show that effect's settings
+    fx 2 1 bypass      switch slot 1 off and on
+    fx 2 1 remove      empty slot 1
     meter              peak levels since the last look
     save-project F     save the song with the mixer and every sound
   built-in synth on the selected track:
@@ -295,11 +305,11 @@ fn trim(x: f64) -> String {
 
 fn print_tracks(session: &Session, mixer: &Mixer) {
     let selected = mixer.selected();
-    println!("    #  {:14} {:16} {:>10} {:>5}  M S  clip", "track", "instrument", "volume", "pan");
+    println!("    #  {:14} {:16} {:>10} {:>5}  M S {:>10}  {:12} clip", "track", "instrument", "volume", "pan", "send", "fx");
     for (i, t) in session.tracks.iter().enumerate() {
         let s = &mixer.tracks()[i];
         println!(
-            "{} {:2}  {:14} {:16} {:>10} {:>5}  {} {}  {}",
+            "{} {:2}  {:14} {:16} {:>10} {:>5}  {} {} {:>10}  {:12} {}",
             if i == selected { ">" } else { " " },
             i + 1,
             t.spec.name,
@@ -308,10 +318,19 @@ fn print_tracks(session: &Session, mixer: &Mixer) {
             pan_text(s.pan()),
             if s.is_muted() { "M" } else { "." },
             if s.is_soloed() { "S" } else { "." },
+            if s.send_db() <= MIN_VOLUME_DB { "off".to_string() } else { db_text(s.send_db()) },
+            fx_summary(s.fx()),
             clip_text(&t.spec.clip, t.clip_beats),
         );
     }
-    println!("       {:14} {:16} {:>10}", "master", "", db_text(mixer.master().volume_db()));
+    println!(
+        "       {:14} {:16} {:>10} {:>5}      {:>10}  -",
+        "reverb return", "", db_text(mixer.reverb_return().volume_db()), "", ""
+    );
+    println!(
+        "       {:14} {:16} {:>10} {:>5}      {:>10}  {}",
+        "master", "", db_text(mixer.master().volume_db()), "", "", fx_summary(mixer.master().fx())
+    );
 }
 
 fn meter_text(peaks: (f32, f32)) -> String {
@@ -330,6 +349,7 @@ fn print_meters(session: &Session, mixer: &Mixer) {
     for (i, t) in session.tracks.iter().enumerate() {
         println!("  {:2} {:14} {}", i + 1, t.spec.name, meter_text(mixer.tracks()[i].take_peaks()));
     }
+    println!("     {:14} {}", "reverb", meter_text(mixer.reverb_return().take_peaks()));
     println!("     {:14} {}", "master", meter_text(mixer.master().take_peaks()));
 }
 
@@ -466,6 +486,33 @@ fn command(line: &str, session: &Session, handle: &EngineHandle) -> Outcome {
             }
             Outcome::Done
         }
+        "send" => {
+            match args {
+                [which, value] => match session.find(which) {
+                    Some(i) => {
+                        let v = if value.eq_ignore_ascii_case("off") { Some(MIN_VOLUME_DB) } else { value.parse::<f32>().ok() };
+                        match v {
+                            Some(v) => {
+                                let db = mixer.tracks()[i].set_send_db(v);
+                                println!("{}: reverb send {}", session.tracks[i].spec.name, db_text(db));
+                            }
+                            None => println!("usage: send 2 -12  (dB, or off)"),
+                        }
+                    }
+                    None => println!("no track {which:?}, see `tracks`"),
+                },
+                _ => println!("usage: send 2 -12  (dB, or off)"),
+            }
+            Outcome::Done
+        }
+        "reverb" => {
+            reverb_command(mixer, args);
+            Outcome::Done
+        }
+        "fx" => {
+            fx_command(session, mixer, args);
+            Outcome::Done
+        }
         "set" | "params" | "preset" | "presets" | "save" => {
             synth_command(session, mixer.selected(), cmd, args);
             Outcome::Done
@@ -473,6 +520,117 @@ fn command(line: &str, session: &Session, handle: &EngineHandle) -> Outcome {
         other => {
             println!("unknown command {other:?}, see --help");
             Outcome::Done
+        }
+    }
+}
+
+/// `reverb`, `reverb decay 3`, `reverb return -2`.
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+fn reverb_command(mixer: &Mixer, args: &[&str]) {
+    let rev = mixer.reverb();
+    match args {
+        [] => {
+            println!("  {:10} {}", "return", db_text(mixer.reverb_return().volume_db()));
+            for (i, p) in REVERB_PARAMS.iter().enumerate() {
+                println!("  {:10} {}{}   {}", p.id, p.format(rev.get(i)), p.unit, p.name);
+            }
+        }
+        ["return", value] => match value.parse::<f32>() {
+            Ok(v) => println!("reverb return: {}", db_text(mixer.reverb_return().set_volume_db(v))),
+            Err(_) => println!("usage: reverb return -2"),
+        },
+        [id, value] => match rev.set_text(id, value) {
+            Ok(v) => {
+                let p = REVERB_PARAMS.iter().find(|p| p.id == *id).unwrap();
+                println!("reverb {id} = {}{}", p.format(v), p.unit);
+            }
+            Err(e) => println!("{e}"),
+        },
+        _ => println!("usage: reverb decay 3  (or just `reverb` to see them all)"),
+    }
+}
+
+fn fx_summary(chain: &FxChainControls) -> String {
+    let names: Vec<String> = chain
+        .slots()
+        .iter()
+        .filter_map(|s| s.kind().map(|k| if s.is_bypassed() { format!("({})", k.id()) } else { k.id().to_string() }))
+        .collect();
+    if names.is_empty() { "-".into() } else { names.join(" ") }
+}
+
+/// `fx TRACK [SLOT [PARAM VALUE | bypass | remove] | add KIND]`.
+#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+fn fx_command(session: &Session, mixer: &Mixer, args: &[&str]) {
+    const USAGE: &str = "usage: fx 2 | fx 2 add eq | fx 2 1 low_gain 3 | fx 2 1 bypass | fx 2 1 remove";
+    let Some((&which, rest)) = args.split_first() else {
+        println!("{USAGE}");
+        return;
+    };
+    let (name, chain) = if which == "master" {
+        ("master".to_string(), mixer.master().fx())
+    } else {
+        match session.find(which) {
+            Some(i) => (session.tracks[i].spec.name.clone(), mixer.tracks()[i].fx()),
+            None => {
+                println!("no track {which:?}, see `tracks`");
+                return;
+            }
+        }
+    };
+    let show_slot = |n: usize| {
+        let s = &chain.slots()[n];
+        match s.kind() {
+            None => println!("{name} fx{}: empty", n + 1),
+            Some(k) => {
+                println!("{name} fx{}: {}{}", n + 1, k.name(), if s.is_bypassed() { " (bypassed)" } else { "" });
+                for (i, p) in k.params().iter().enumerate() {
+                    println!("    {:10} {}{}   {}", p.id, p.format(s.get(i)), p.unit, p.name);
+                }
+            }
+        }
+    };
+    match rest {
+        [] => {
+            for n in 0..chain.slots().len() {
+                show_slot(n);
+            }
+        }
+        ["add", kind] => match FxKind::from_id(kind) {
+            Ok(k) => match chain.first_free() {
+                Some(n) => {
+                    chain.slots()[n].set_kind(Some(k));
+                    println!("{name} fx{}: {}", n + 1, k.name());
+                }
+                None => println!("{name}: all {} slots are taken, remove one first", chain.slots().len()),
+            },
+            Err(e) => println!("{e}"),
+        },
+        [slot, more @ ..] => {
+            let Some(n) = slot.parse::<usize>().ok().filter(|n| (1..=chain.slots().len()).contains(n)).map(|n| n - 1) else {
+                println!("{USAGE}");
+                return;
+            };
+            let s = &chain.slots()[n];
+            match more {
+                [] => show_slot(n),
+                ["remove"] => {
+                    s.set_kind(None);
+                    println!("{name} fx{}: empty", n + 1);
+                }
+                ["bypass"] if s.kind().is_some() => {
+                    s.set_bypass(!s.is_bypassed());
+                    println!("{name} fx{}: {}", n + 1, if s.is_bypassed() { "bypassed" } else { "on" });
+                }
+                [id, value] => match s.set_text(id, value) {
+                    Ok(v) => {
+                        let p = s.kind().unwrap().params().iter().find(|p| p.id == *id).unwrap();
+                        println!("{name} fx{}: {id} = {}{}", n + 1, p.format(v), p.unit);
+                    }
+                    Err(e) => println!("{name} fx{}: {e}", n + 1),
+                },
+                _ => println!("{USAGE}"),
+            }
         }
     }
 }

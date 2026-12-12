@@ -102,8 +102,11 @@ fn demo_song_mixes_three_tracks() {
         assert!(pl.max(pr) > 0.01, "{} is silent", t.spec.name);
     }
 
-    // solo the bass: only it is heard, so the master equals its level
+    // solo the bass: only it is heard, so the master equals its level (the
+    // reverb return stays up under solo, like in most mixers, so it is muted
+    // here to keep the other tracks' tails out)
     mixer.track(0).unwrap().set_solo(true);
+    mixer.reverb_return().set_mute(true);
     offline::render(&mut e, 4800, 256); // let the others ramp out
     for s in mixer.tracks() {
         s.take_peaks();

@@ -14,6 +14,10 @@ What it does:
   one track per part (per MIDI track, or per channel in a single-track file).
 - **Mixer**: volume, pan, mute and solo on every track, a master fader, and
   peak meters. Changes ramp over a block, so nothing clicks.
+- **Effects**: four insert slots on every track and on the master (an EQ for
+  now: low cut, low shelf, mid bell, high shelf), and one shared reverb fed
+  by a post-fader send on each track. Settings glide and switching an effect
+  on or off crossfades, so nothing clicks here either.
 - **Projects**: a song is a plain text file (tracks, sounds, clips, mixer);
   `save-project` writes the current state, `--project` opens it.
 - **Transport and clock**: play, stop, rewind, tempo. The song position is kept
@@ -74,6 +78,12 @@ While it runs on JACK, type a command and press Enter:
 | `pan 2 -0.5` | pan from -1 (left) to 1 (right) |
 | `mute 2` / `solo 2` | switch mute or solo |
 | `master -3` | master volume |
+| `send 2 -12` | track 2's send to the reverb in dB (`send 2 off`) |
+| `reverb` / `reverb decay 3` | the reverb's settings / change one (`reverb return -2`: its return level) |
+| `fx 2` | track 2's effects (`fx master` for the master's) |
+| `fx 2 add eq` | put an EQ in the first free slot |
+| `fx 2 1 low_gain 3` / `fx 2 1` | change / show a setting of the effect in slot 1 |
+| `fx 2 1 bypass` / `fx 2 1 remove` | switch the effect off and on / empty the slot |
 | `meter` | peak levels since the last look |
 | `save-project song.daw` | save the song with the mixer and every sound |
 | `set cutoff 800` | change a synth parameter on the selected track (`set filter_type ladder`) |
@@ -92,6 +102,9 @@ A project file is plain text too:
 # mini-daw project
 tempo = 120
 master = -3
+reverb.return = -2            # the shared reverb's return level
+reverb.decay = 2.5            # decay, predelay, damp, lowcut, width
+master.fx1 = eq               # insert effects on the master, fx1 to fx4
 
 [track bass]
 instrument = runedsp          # runedsp, plugin or test-tone
@@ -102,6 +115,11 @@ pan = -0.2
 mute = off
 solo = off
 synth.cutoff = 600            # any synth parameter, after the preset
+send.reverb = -12             # post-fader send to the reverb, dB or off
+fx1 = eq                      # insert effects, fx1 to fx4, run in order
+fx1.lowcut = 40               # lowcut, low_freq, low_gain, mid_freq,
+fx1.mid_gain = -3             # mid_gain, mid_q, high_freq, high_gain
+fx1.bypass = off
 
 [track keys]
 instrument = plugin
@@ -134,7 +152,8 @@ only, no JACK).
 | --- | --- |
 | `src/engine.rs` | audio-thread loop: commands in, events, graph, clock |
 | `src/graph.rs` | `Node` trait, tracks, mixing into the master, test tone |
-| `src/mixer.rs` | channel strips shared lock-free: volume, pan, mute, solo, meters |
+| `src/mixer.rs` | channel strips shared lock-free: volume, pan, mute, solo, sends, meters |
+| `src/fx.rs` | insert slots, the EQ and the shared reverb, with their lock-free settings |
 | `src/project.rs` | project files, the demo song, building tracks from a project |
 | `src/builtin_synth.rs` | RuneDSP as a graph node, through the Zig engine's C API |
 | `src/synth_params.rs` | parameter table, lock-free parameter values, presets, MIDI CC map |
@@ -164,7 +183,11 @@ atomics the control thread writes and the audio thread reads once per block,
 ramping its gains across the block. Meters go the other way: the audio
 thread keeps the highest peak, the control side reads and resets it. Pan
 is a balance (the centre leaves both sides at full level), because the
-instruments are stereo. When the keyboard moves to another track, notes
+instruments are stereo. Effects follow the same pattern: their settings are
+atomics read once per block, the EQ glides its filters toward new settings,
+and the reverb's delay lines are allocated up front for rates up to 192 kHz.
+The reverb's return stays up when a track is soloed, as in most mixers, so a
+soloed track keeps its space. When the keyboard moves to another track, notes
 still held on the old one are released.
 
 Synth parameters live in atomics with a change counter. The control thread
@@ -183,7 +206,8 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 ## Not yet
 
-Audio clips and recording, effects and sends on tracks, editing clips,
+Audio clips and recording, more effects (delay and compressor are next),
+editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
 restart, MIDI output, and a UI. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

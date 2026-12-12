@@ -32,7 +32,7 @@ pub struct ParamSpec {
     pub kind: ParamKind,
 }
 
-const fn float(id: &'static str, name: &'static str, min: f32, max: f32, default: f32, skew: f32, unit: &'static str) -> ParamSpec {
+pub(crate) const fn float(id: &'static str, name: &'static str, min: f32, max: f32, default: f32, skew: f32, unit: &'static str) -> ParamSpec {
     ParamSpec { id, name, min, max, default, skew, unit, kind: ParamKind::Float }
 }
 
