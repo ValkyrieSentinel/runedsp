@@ -87,7 +87,15 @@ For export: `--loops N` (passes of the longest clip, default 1), `--bars N`,
 master on top, then the arrange view. Each track has a head on the left with
 its mute, solo, volume, pan and level meter, and a lane on the right where its
 clip loops along the song with its notes drawn in, under a bar ruler; the
-take being recorded shows in red. The reverb return comes last. The command line at the bottom takes every command below, and F2
+take being recorded shows in red. The reverb return comes last.
+
+Tab (or the arrange / mixer switch on top) shows the mixer instead: a column
+per track, then the reverb return and the master, each with its four effect
+slots, reverb send, pan, mute, solo, a fader and a meter. Click an empty slot
+to add an EQ, compressor or delay; click a full one to set it up in the panel
+on the right (double-click a value for its default), right-click it to bypass
+or remove it. The reverb return's slot opens the shared reverb's settings. A
+thin yellow line under a compressor shows how much it is turning down. The command line at the bottom takes every command below, and F2
 shows what they answered.
 
 ```bash
@@ -111,6 +119,7 @@ already. The default build leaves the window out.
 | M / S | mute / solo the selected track |
 | + / - | zoom the song in / out (Ctrl+wheel zooms around the pointer, Shift+wheel scrolls) |
 | F | follow the playhead or not |
+| Tab | switch between the arrange view and the mixer |
 | click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
 | Ctrl+S | save the project (to the file it was opened from) |
@@ -242,7 +251,8 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/export.rs` | export to WAV, FLAC, MP3 and MIDI, with the tail |
 | `src/midi_out.rs` | clips to a MIDI file |
 | `src/control.rs` | the typed commands, recording and export, shared by the terminal and the window |
-| `src/gui.rs` | the window (feature `gui`) |
+| `src/gui.rs` | the window (feature `gui`): transport, arrange view, command line |
+| `src/gui/mixer_page.rs` | the window's mixer page and effect settings |
 | `src/main.rs` | command line |
 
 ## Real-time rules
@@ -291,6 +301,6 @@ RUNEDSP_CLAP=target/release/librunedsp.so cargo test -p mini-daw --test clap_run
 
 Audio clips and recording, editing clips,
 parameters and state for hosted CLAP plugins, plugin GUIs, the plugin asking for a
-restart, MIDI output, and in the window moving and editing clips, the effects
-and a piano roll. A real-time safety layer (guarding the
+restart, MIDI output, and in the window moving and editing clips, dialogs for
+opening, saving and exporting, and a piano roll. A real-time safety layer (guarding the
 output against bad samples and audio-thread stalls) comes as its own step.

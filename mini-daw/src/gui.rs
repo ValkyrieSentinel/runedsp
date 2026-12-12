@@ -1,6 +1,8 @@
-//! The window: transport on top, the arrange view (each track's head with
-//! its mixer strip, and its clip looping along a lane under a bar ruler), and
-//! a command line that takes the same commands as the terminal.
+//! The window: transport on top, then one of two pages, and a command line
+//! that takes the same commands as the terminal. The arrange page has each
+//! track's head with its strip, and its clip looping along a lane under a bar
+//! ruler; the mixer page (Tab) has a column per track with its effects, reverb
+//! send, fader and meter.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
 //! engine exactly as the terminal does: faders, mutes and meters through the
@@ -28,6 +30,9 @@ use crate::engine::{Command, EngineHandle};
 use crate::mixer::{MAX_VOLUME_DB, Strip, gain_to_db};
 use crate::project::{ClipSpec, Session};
 use crate::sequence::Sequence;
+
+mod mixer_page;
+use mixer_page::FxTarget;
 
 /// What the window needs. `stop_audio` stops the audio backend; it runs after
 /// the engine has shut down and before the session (and its plugins) is
@@ -215,6 +220,15 @@ struct App {
     /// What each track's clip looks like in its lane.
     clips: Vec<ClipView>,
     view: View,
+    page: Page,
+    /// The effect whose settings the mixer page shows.
+    fx_open: Option<FxTarget>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Arrange,
+    Mixer,
 }
 
 const LOG_LINES: usize = 300;
@@ -241,6 +255,8 @@ impl App {
             tempo_editing: false,
             clips: Vec::new(),
             view: View { start: 0.0, ppb: 24.0, follow: true },
+            page: Page::Arrange,
+            fx_open: None,
         };
         app.sync_clips();
         for w in std::mem::take(&mut app.session.warnings) {
@@ -248,7 +264,7 @@ impl App {
         }
         app.say(
             "Space play/stop, Home rewind, R record, Up/Down pick a track, M mute, S solo, + - zoom, F follow, \
-             / command line, F2 log",
+             Tab mixer, / command line, F2 log",
         );
         app
     }
@@ -366,6 +382,9 @@ impl App {
         if pressed(Key::Slash, none) {
             self.focus_line = true;
         }
+        if pressed(Key::Tab, none) {
+            self.page = if self.page == Page::Arrange { Page::Mixer } else { Page::Arrange };
+        }
         if pressed(Key::F, none) {
             self.view.follow = !self.view.follow;
         }
@@ -462,6 +481,13 @@ impl App {
                 })
                 .response
                 .on_hover_text("Grid for recorded notes");
+
+            ui.add_space(10.0);
+            for (page, name) in [(Page::Arrange, "arrange"), (Page::Mixer, "mixer")] {
+                if toggle_text(ui, name, self.page == page).on_hover_text("Switch pages (Tab)").clicked() {
+                    self.page = page;
+                }
+            }
 
             if let Some(t) = self.studio.recording() {
                 let name = &self.session.tracks[t].spec.name;
@@ -695,9 +721,14 @@ impl eframe::App for App {
                 .frame(bar(theme::BG))
                 .show(ui, |ui| self.log_panel(ui));
         }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG))
-            .show(ui, |ui| self.arrange(ui));
+        match self.page {
+            Page::Arrange => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG))
+                    .show(ui, |ui| self.arrange(ui));
+            }
+            Page::Mixer => self.mixer(ui),
+        }
 
         // redraw often only while something moves
         let busy = self.handle.status().is_playing()
