@@ -244,6 +244,16 @@ impl SlotControls {
         self.params.get(index)
     }
 
+    /// Sets parameter `index` of the effect in the slot (clamped to its
+    /// range); returns the value set, or None for an empty slot or a wrong
+    /// index.
+    pub fn set(&self, index: usize, v: f32) -> Option<f32> {
+        let spec = self.kind()?.params().get(index)?;
+        let v = spec.sanitize(v);
+        self.params.set(index, v);
+        Some(v)
+    }
+
     /// Sets a parameter of the effect in the slot from text.
     pub fn set_text(&self, id: &str, text: &str) -> Result<f32, String> {
         let kind = self.kind().ok_or("the slot is empty")?;
@@ -307,6 +317,13 @@ impl Default for ReverbControls {
 impl ReverbControls {
     pub fn get(&self, index: usize) -> f32 {
         self.params.get(index)
+    }
+
+    /// Sets parameter `index` (clamped to its range); None for a wrong index.
+    pub fn set(&self, index: usize, v: f32) -> Option<f32> {
+        let v = REVERB_PARAMS.get(index)?.sanitize(v);
+        self.params.set(index, v);
+        Some(v)
     }
 
     pub fn set_text(&self, id: &str, text: &str) -> Result<f32, String> {
@@ -1198,5 +1215,19 @@ mod tests {
         let tail = &l[(29.0 * FS) as usize..];
         assert!(tail.iter().chain(&r[(29.0 * FS) as usize..]).all(|v| *v == 0.0 || v.is_normal()));
         assert!(tail.iter().all(|v| v.abs() < 1e-12));
+    }
+
+    #[test]
+    fn set_by_index_clamps_and_needs_an_effect() {
+        let slot = SlotControls::default();
+        assert_eq!(slot.set(0, 1.0), None);
+        slot.set_kind(Some(FxKind::Compressor));
+        assert_eq!(slot.set(1, 50.0), Some(20.0)); // ratio tops out at 20:1
+        assert_eq!(slot.get(1), 20.0);
+        assert_eq!(slot.set(99, 1.0), None);
+        let rev = ReverbControls::default();
+        assert_eq!(rev.set(0, 4.5), Some(4.5));
+        assert_eq!(rev.set(0, -1.0), Some(0.3));
+        assert_eq!(rev.set(REVERB_PARAMS.len(), 1.0), None);
     }
 }
