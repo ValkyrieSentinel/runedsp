@@ -398,7 +398,8 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
                 eprintln!("{e}");
             }
         });
-        return mini_daw::gui::run(mini_daw::gui::Parts {
+        let connect = o.connect;
+        let open = mini_daw::gui::run(mini_daw::gui::Parts {
             title,
             project: o.project.clone(),
             session,
@@ -406,7 +407,11 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
             studio,
             quit,
             stop_audio,
-        });
+        })?;
+        return match open {
+            Some(project) => start_again(&project, connect),
+            None => Ok(()),
+        };
     }
 
     let session = run_terminal(o, session, handle, studio, quit);
@@ -414,6 +419,20 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
     // plugins (in the session) must outlive the engine, which JACK held
     drop(session);
     Ok(())
+}
+
+/// Replaces this process with mini-daw's window on `project`: the window's
+/// open dialog ends up here once JACK has stopped.
+#[cfg(feature = "gui")]
+fn start_again(project: &std::path::Path, connect: bool) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find mini-daw to start again: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--gui").arg("--project").arg(project);
+    if connect {
+        cmd.arg("--connect");
+    }
+    Err(format!("cannot start mini-daw again: {}", cmd.exec()))
 }
 
 /// The typed-command loop: reads stdin until `q` or Ctrl-C. Hands the
