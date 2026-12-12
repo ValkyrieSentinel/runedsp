@@ -116,3 +116,34 @@ fn two_plugin_tracks_from_one_file() {
     drop(engine);
     drop(session);
 }
+
+/// Hosts call the plugin with blocks of any length (not just multiples of the
+/// engine's 8 frames). The sound must not depend on that: before, the plugin
+/// threw away the rest of every 8-frame vector and the audio crackled.
+#[test]
+fn plugin_block_size_does_not_change_the_sound() {
+    let Some(path) = plugin_path() else {
+        eprintln!("RUNEDSP_CLAP not set, skipping");
+        return;
+    };
+    const SR: f64 = 48_000.0;
+    let lib = ClapLibrary::load(&path).expect("load plugin");
+    let render = |block: usize| {
+        let mut inst = ClapInstance::new(&lib, None).expect("create plugin");
+        let proc = inst.activate(SR, block as u32).expect("activate");
+        let mut graph = Graph::new(block);
+        graph.add_track(TrackSetup::new("runedsp", Box::new(proc), Sequence::demo()));
+        let (mut engine, mut handle) = Engine::new(graph, Transport::new(SR, 120.0));
+        handle.send(Command::Play).unwrap();
+        let (l, _) = offline::render(&mut engine, (SR * 2.0) as usize, block);
+        handle.send(Command::Shutdown).unwrap();
+        let _ = offline::render(&mut engine, 1, 1);
+        drop(engine);
+        drop(inst);
+        l
+    };
+    let a = render(256);
+    let b = render(37);
+    let max_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-4, "outputs differ by {max_diff}");
+}

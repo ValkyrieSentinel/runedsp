@@ -67,7 +67,8 @@ fn parameter_changes_reach_the_engine() {
 
     params.set_text("gain", "-40").unwrap();
     let (quiet, _) = offline::render(&mut e, 48_000, 256);
-    let ratio = rms(&quiet) / rms(&loud);
+    // The volume glides over ~15 ms instead of jumping, so skip the start.
+    let ratio = rms(&quiet[4800..]) / rms(&loud);
     assert!(ratio < 0.05, "gain change had no effect (ratio {ratio})");
 }
 

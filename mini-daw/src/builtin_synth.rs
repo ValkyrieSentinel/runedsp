@@ -116,7 +116,12 @@ pub struct RuneSynth {
     setter_index: Vec<usize>,
     gain_index: usize,
     applied_generation: u64,
+    /// Volume knob as linear gain, and the value that glides towards it per
+    /// sample (a jump from one block to the next is heard as zipper noise).
     gain: f32,
+    gain_now: f32,
+    /// Per-sample glide coefficient (about 15 ms).
+    gain_coeff: f32,
     /// One rendered vector, interleaved, and how much of it is still unread.
     /// Lets blocks of any length (not just multiples of 8) come out seamless.
     vector: [f32; VECTOR * 2],
@@ -146,11 +151,14 @@ impl RuneSynth {
             gain_index: index_of("gain").expect("gain parameter"),
             applied_generation: 0,
             gain: 1.0,
+            gain_now: 1.0,
+            gain_coeff: 1.0 - (-1.0 / (0.015 * sample_rate as f32)).exp(),
             vector: [0.0; VECTOR * 2],
             vector_pos: VECTOR,
         };
         unsafe { runedsp_set_master_makeup_gain(handle, MAKEUP_GAIN) };
         synth.apply_params();
+        synth.gain_now = synth.gain;
         Ok(synth)
     }
 
@@ -224,8 +232,9 @@ impl Node for RuneSynth {
                 unsafe { runedsp_process(self.handle, self.vector.as_mut_ptr(), VECTOR * 2) };
                 self.vector_pos = 0;
             }
-            out_l[i] = self.vector[self.vector_pos * 2] * self.gain;
-            out_r[i] = self.vector[self.vector_pos * 2 + 1] * self.gain;
+            self.gain_now += (self.gain - self.gain_now) * self.gain_coeff;
+            out_l[i] = self.vector[self.vector_pos * 2] * self.gain_now;
+            out_r[i] = self.vector[self.vector_pos * 2 + 1] * self.gain_now;
             self.vector_pos += 1;
         }
         // anything left over still takes effect, for the next block

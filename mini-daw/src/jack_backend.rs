@@ -31,6 +31,7 @@ struct Process {
 
 impl ProcessHandler for Process {
     fn process(&mut self, _: &Client, ps: &ProcessScope) -> Control {
+        flush_denormals_to_zero();
         self.live.clear();
         for raw in self.midi_in.iter(ps) {
             if let Some(ev) = MidiEvent::from_bytes(raw.time, raw.bytes) {
@@ -108,4 +109,31 @@ pub fn start(client: Client, engine: Engine, connect: bool) -> Result<RunningJac
         }
     }
     Ok(RunningJack { active })
+}
+
+/// Makes the CPU treat denormal floats (tiny values left in filter and echo
+/// tails after a long silence) as zero on this thread. Without it those
+/// values make the math many times slower and the audio crackles. Cheap, so
+/// it is simply set at the start of every callback.
+#[inline]
+fn flush_denormals_to_zero() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // MXCSR: FTZ (bit 15) and DAZ (bit 6)
+        let mut csr: u32 = 0;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack));
+        let want = csr | 0x8040;
+        if want != csr {
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &want, options(nostack));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // FPCR.FZ (bit 24)
+        let fpcr: u64;
+        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack));
+        if fpcr & (1 << 24) == 0 {
+            std::arch::asm!("msr fpcr, {}", in(reg) fpcr | (1 << 24), options(nomem, nostack));
+        }
+    }
 }
