@@ -11,6 +11,7 @@ use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, ParamSpec, SynthPa
 /// The knobs, in sections. Every parameter of the synth is in exactly one.
 const SECTIONS: &[(&str, &[&str])] = &[
     ("oscillator", &["morph", "sub_level", "sub_octave", "sub_waveform"]),
+    ("kick", &["kick_punch_hz", "kick_punch_ms", "kick_body_hz", "kick_body_ms", "kick_click"]),
     ("filter", &["filter_type", "cutoff", "resonance", "filter_drive", "ladder_resonance", "ladder_drive"]),
     ("drive", &["shaper_drive", "shaper_asym", "master_saturation"]),
     (
@@ -40,6 +41,11 @@ fn label(id: &str) -> &str {
         "sub_level" => "sub",
         "sub_octave" => "sub oct",
         "sub_waveform" => "sub wave",
+        "kick_punch_hz" => "punch hz",
+        "kick_punch_ms" => "punch ms",
+        "kick_body_hz" => "body hz",
+        "kick_body_ms" => "body ms",
+        "kick_click" => "click",
         "filter_type" => "type",
         "cutoff" => "cutoff",
         "resonance" => "reso",

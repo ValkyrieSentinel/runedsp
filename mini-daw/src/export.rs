@@ -309,28 +309,11 @@ pub fn quantize(samples: &[f32], bits: u16, seed: u32) -> Vec<i32> {
 }
 
 pub fn write_wav(path: &Path, sr: u32, left: &[f32], right: &[f32], bits: u16) -> Result<(), String> {
-    if bits == 32 {
-        return offline::write_wav(path, sr, left, right);
-    }
-    let spec = hound::WavSpec {
-        channels: 2,
-        sample_rate: sr,
-        bits_per_sample: bits,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let err = |e: hound::Error| format!("cannot write {}: {e}", path.display());
-    let mut w = hound::WavWriter::create(path, spec).map_err(err)?;
-    let (l, r) = (quantize(left, bits, 1), quantize(right, bits, 2));
-    for (a, b) in l.iter().zip(&r) {
-        if bits == 16 {
-            w.write_sample(*a as i16).map_err(err)?;
-            w.write_sample(*b as i16).map_err(err)?;
-        } else {
-            w.write_sample(*a).map_err(err)?;
-            w.write_sample(*b).map_err(err)?;
-        }
-    }
-    w.finalize().map_err(err)
+    offline::write_wav(path, sr, left, right, bits)
+}
+
+pub fn write_wav_24(path: &Path, sr: u32, left: &[f32], right: &[f32]) -> Result<(), String> {
+    offline::write_wav_24(path, sr, left, right)
 }
 
 pub fn write_flac(path: &Path, sr: u32, left: &[f32], right: &[f32], bits: u16) -> Result<(), String> {
@@ -505,7 +488,7 @@ mod tests {
         assert_eq!(rep.tracks, vec!["bass".to_string()]);
         export(&song(), &pad, &Settings { track: Some(1), ..s.clone() }).unwrap();
         let read = |p: &Path| -> Vec<f32> {
-            hound::WavReader::open(p).unwrap().samples::<i32>().map(|x| x.unwrap() as f32 / 8_388_607.0).collect()
+            hound::WavReader::open(p).unwrap().samples::<i32>().map(|s| s.unwrap() as f32 / 8_388_607.0).collect()
         };
         let (all, bass_x, pad) = (read(&all), read(&bass), read(&pad));
         assert!(rms(&bass_x) > 0.01 && rms(&pad) > 0.01);

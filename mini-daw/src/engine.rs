@@ -169,6 +169,8 @@ impl EngineHandle {
 pub struct Engine {
     graph: Graph,
     transport: Transport,
+    mixer: Arc<Mixer>,
+
     commands: rtrb::Consumer<Command>,
     recorded: rtrb::Producer<SeqEvent>,
     recording: bool,
@@ -195,6 +197,7 @@ impl Engine {
         let engine = Engine {
             graph,
             transport,
+            mixer: mixer.clone(),
             commands: consumer,
             recorded: rec_tx,
             recording: false,
@@ -422,10 +425,10 @@ mod tests {
         e.process(&[], &mut l, &mut r);
         assert!(rms(&l) > 0.01);
         assert!(h.status().is_playing());
-        assert!((h.status().position_beats() - 0.2).abs() < 1e-9); // 0.1 s at 120 bpm
+        assert!((h.status().position_beats() - 0.2).abs() < 1e-9);
 
         h.send(Command::Stop).unwrap();
-        e.process(&[], &mut l, &mut r); // note offs + release tail
+        e.process(&[], &mut l, &mut r);
         e.process(&[], &mut l, &mut r);
         assert_eq!(rms(&l), 0.0);
         assert!(!h.status().is_playing());
@@ -438,7 +441,7 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);
         h.send(Command::Locate(8.0)).unwrap();
         e.process(&[], &mut l, &mut r);
-        assert_eq!(h.status().position_beats(), 8.0); // stopped: stays there
+        assert_eq!(h.status().position_beats(), 8.0);
         h.send(Command::Locate(-3.0)).unwrap();
         e.process(&[], &mut l, &mut r);
         assert_eq!(h.status().position_beats(), 0.0);
@@ -462,14 +465,12 @@ mod tests {
     #[test]
     fn live_midi_plays_while_stopped_and_large_blocks_are_split() {
         let (mut e, _h) = engine_with(Box::new(TestTone::new(48_000.0)), Sequence::empty());
-        // 1000-frame backend block, graph max is 256: four chunks
         let (mut l, mut r) = (vec![0.0; 1000], vec![0.0; 1000]);
         e.process(&[MidiEvent::note_on(600, 0, 69, 127)], &mut l, &mut r);
         assert!(l[..600].iter().all(|&x| x == 0.0));
         assert!(l[601..].iter().any(|&x| x != 0.0));
     }
 
-    /// A node that records what it was given.
     struct Recorder(Arc<Mutex<Vec<(u64, MidiEvent)>>>, Arc<AtomicBool>);
     impl Node for Recorder {
         fn name(&self) -> &str {
@@ -512,16 +513,13 @@ mod tests {
         let (mut e, mut h) = engine_with(Box::new(Recorder(log.clone(), down.clone())), seq);
         h.send(Command::Play).unwrap();
         let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
-        // 2 beats at 120 bpm / 48 kHz = 48000 samples; stop at 2.5 beats
         for _ in 0..(60_000 / 128) {
             e.process(&[], &mut l, &mut r);
         }
         assert!(h.shutdown_now_for_test(&mut e));
         let log = log.lock().unwrap();
-        // beat 1 at 120 bpm / 48 kHz is sample 24000
         assert_eq!(log[0].0, 24_000);
         assert_eq!(log[0].1.as_note_on(), Some((60, 100)));
-        // the note was still on when we shut down, so a note off was sent
         assert_eq!(log.last().unwrap().1.as_note_off(), Some(60));
         assert!(down.load(Ordering::SeqCst));
         assert!(h.status().is_stopped());
@@ -534,7 +532,6 @@ mod tests {
         let (mut e, mut h) = engine_with(Box::new(Recorder(log.clone(), down.clone())), Sequence::empty());
         let (mut l, mut r) = (vec![0.0; 1000], vec![0.0; 1000]);
 
-        // not playing yet: heard, but not recorded
         h.send(Command::Record(true)).unwrap();
         e.process(&[MidiEvent::note_on(10, 0, 50, 90)], &mut l, &mut r);
         let mut got = Vec::new();
@@ -542,8 +539,7 @@ mod tests {
         assert!(got.is_empty());
 
         h.send(Command::Play).unwrap();
-        e.process(&[], &mut l, &mut r); // beats 0 .. 1000 samples
-        // 500 samples into the next block: 1500 samples = 0.0625 beats in
+        e.process(&[], &mut l, &mut r);
         e.process(&[MidiEvent::note_on(500, 0, 60, 100), MidiEvent::note_off(900, 0, 60)], &mut l, &mut r);
         h.send(Command::Record(false)).unwrap();
         e.process(&[MidiEvent::note_on(0, 0, 62, 100)], &mut l, &mut r);
@@ -553,20 +549,18 @@ mod tests {
         assert_eq!(got[0].data, [0x90, 60, 100]);
         assert!((got[1].beat - 1900.0 / 24_000.0).abs() < 1e-9);
 
-        // the take becomes the track's clip and plays from the next block
         let clip = Sequence::from_take(&got, 0.0, 1.0, 4.0, Some(0.25));
         h.set_clip(0, clip).unwrap();
         h.send(Command::Rewind).unwrap();
         log.lock().unwrap().clear();
         e.process(&[], &mut l, &mut r);
         let first = log.lock().unwrap().iter().find(|(_, ev)| ev.as_note_on().is_some()).copied();
-        assert_eq!(first.map(|(_, ev)| ev.data), Some([0x90, 60, 100])); // quantized to beat 0
+        assert_eq!(first.map(|(_, ev)| ev.data), Some([0x90, 60, 100]));
         assert_eq!(e.graph.longest_clip_beats(), 4.0);
         h.free_old_clips();
     }
 
     impl EngineHandle {
-        /// Shutdown helper for tests where the "audio thread" is this thread.
         fn shutdown_now_for_test(&mut self, e: &mut Engine) -> bool {
             self.send(Command::Shutdown).unwrap();
             let (mut l, mut r) = (vec![0.0; 16], vec![0.0; 16]);

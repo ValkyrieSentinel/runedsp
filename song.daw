@@ -1,0 +1,101 @@
+# mini-daw project
+tempo = 124
+master = 0
+
+[track bass]
+instrument = runedsp
+item = 0 4 bass-edit2.mid
+item = 4 4 bass-edit3.mid
+volume = 4
+pan = 0
+mute = off
+solo = off
+synth.gain = 0
+synth.cutoff = 600
+synth.filter_type = Ladder (Moog)
+synth.ladder_resonance = 2.2
+synth.ladder_drive = 4
+synth.shaper_drive = 1.5
+synth.master_saturation = 2.5
+synth.env_attack = 0.002
+synth.env_decay = 0.22
+synth.env_sustain = 0.35
+synth.env_release = 0.12
+synth.env_amount = 2200
+synth.chorus_enabled = off
+synth.sub_level = 0.6
+synth.reverb_mix = 0.05
+fx1 = eq
+fx1.lowcut = 30
+fx1.mid_freq = 350
+fx1.mid_gain = -3
+fx2 = comp
+fx2.ratio = 4
+fx2.attack = 8
+fx2.release = 150
+fx2.makeup = 4
+
+[track arp]
+instrument = runedsp
+item = 0 4 arp-edit2.mid
+item = 4 4 arp-edit3.mid
+volume = -4
+pan = 0.35
+mute = off
+solo = off
+synth.gain = -2
+synth.cutoff = 900
+synth.resonance = 3
+synth.morph = 3
+synth.env_attack = 0.001
+synth.env_decay = 0.18
+synth.env_release = 0.25
+synth.env_amount = 4500
+synth.chorus_mix = 0.3
+synth.reverb_mix = 0.25
+send.reverb = -5
+fx1 = eq
+fx1.lowcut = 150
+fx1.high_gain = 2
+fx2 = delay
+fx2.mix = 0.35
+fx2.tone = 4000
+
+[track pad]
+instrument = runedsp
+item = 0 4 pad-edit1.mid
+item = 4 4 pad-edit1.mid
+volume = -6
+pan = -0.3
+mute = off
+solo = off
+synth.gain = 0
+synth.cutoff = 2400
+synth.resonance = 0.7
+synth.morph = 6
+synth.lfo_rate = 0.25
+synth.master_saturation = 1.5
+synth.env_attack = 0.4
+synth.env_decay = 1.2
+synth.env_sustain = 0.8
+synth.env_release = 2.5
+synth.chorus_depth = 18
+synth.chorus_mix = 0.6
+synth.reverb_mix = 0.55
+synth.reverb_feedback = 0.8
+send.reverb = -3
+fx1 = eq
+fx1.lowcut = 200
+fx1.mid_freq = 500
+fx1.mid_gain = -2
+
+[track track4]
+instrument = runedsp
+item = 0 4 none
+item = 4 4 none
+item = 4 4 none
+item = 4 4 none
+volume = 0
+pan = 0
+mute = off
+solo = off

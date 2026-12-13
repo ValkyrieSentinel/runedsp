@@ -77,7 +77,7 @@ fn hosts_runedsp_and_plays_the_demo() {
     drop(lib); // deinit + dlclose
 
     if let Ok(out) = std::env::var("MINI_DAW_TEST_WAV") {
-        offline::write_wav(out.as_ref(), SR as u32, &l, &r).unwrap();
+        offline::write_wav(out.as_ref(), SR as u32, &l, &r, 24).unwrap();
     }
 }
 

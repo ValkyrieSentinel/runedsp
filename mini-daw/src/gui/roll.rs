@@ -17,6 +17,7 @@ use crate::midi_out::{self, MidiPart};
 use crate::project::to_ticks;
 use crate::sequence::SeqEvent;
 use eframe::egui::{CursorIcon, PointerButton, Pos2};
+use crate::project::ClipSpec;
 
 const KEYS_W: f32 = 44.0;
 const VEL_H: f32 = 56.0;

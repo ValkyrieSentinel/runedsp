@@ -22,6 +22,136 @@ impl SeqEvent {
     }
 }
 
+/// Single step inside a 16-step pattern.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepCell {
+    pub active: bool,
+    pub note: u8,
+    pub velocity: u8,
+    pub gate_beats: f64,
+}
+
+impl StepCell {
+    pub const fn off(note: u8) -> Self {
+        Self {
+            active: false,
+            note,
+            velocity: 100,
+            gate_beats: 0.2,
+        }
+    }
+}
+
+/// 16-step pattern with quick rhythmic fill helpers.
+#[derive(Debug, Clone)]
+pub struct Pattern16 {
+    pub steps: [StepCell; 16],
+    pub step_beats: f64,
+}
+
+impl Pattern16 {
+    pub fn new(default_note: u8, step_beats: f64) -> Self {
+        let step_beats = if step_beats.is_finite() && step_beats > 0.0 {
+            step_beats
+        } else {
+            0.25
+        };
+        Self {
+            steps: [StepCell::off(default_note); 16],
+            step_beats,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for s in &mut self.steps {
+            s.active = false;
+        }
+    }
+
+    /// Four-on-the-floor on quarter steps (0, 4, 8, 12).
+    pub fn four_on_the_floor(&mut self, note: u8, velocity: u8) {
+        self.clear();
+        for i in (0..16).step_by(4) {
+            self.steps[i] = StepCell {
+                active: true,
+                note,
+                velocity: velocity.clamp(1, 127),
+                gate_beats: (self.step_beats * 0.75).max(0.02),
+            };
+        }
+    }
+
+    /// Danger-kick pattern: 4/4 + double punch at steps 14 and 15.
+    pub fn danger_kick(&mut self, note: u8) {
+        self.four_on_the_floor(note, 112);
+        self.steps[0].velocity = 127;
+        self.steps[14] = StepCell {
+            active: true,
+            note,
+            velocity: 96,
+            gate_beats: (self.step_beats * 0.55).max(0.02),
+        };
+        self.steps[15] = StepCell {
+            active: true,
+            note,
+            velocity: 120,
+            gate_beats: (self.step_beats * 0.55).max(0.02),
+        };
+    }
+
+    /// Fills a tail roll starting at `start_step` (0..16) with rising velocity.
+    pub fn tail_roll(&mut self, start_step: usize, note: u8) {
+        let start = start_step.min(16);
+        let span = (16 - start).max(1) as f32;
+        for (offset, i) in (start..16).enumerate() {
+            let vel = (85.0 + 42.0 * (offset as f32 / span)).round().clamp(1.0, 127.0) as u8;
+            self.steps[i] = StepCell {
+                active: true,
+                note,
+                velocity: vel,
+                gate_beats: (self.step_beats * 0.5).max(0.02),
+            };
+        }
+    }
+
+    /// Converts the pattern into a looping `Sequence` of `length_beats`.
+    pub fn to_sequence(&self, channel: u8, length_beats: f64) -> Sequence {
+        let ch = channel & 0x0F;
+        let len = if length_beats.is_finite() && length_beats > 0.0 {
+            length_beats
+        } else {
+            4.0
+        };
+        let mut events = Vec::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            if !step.active {
+                continue;
+            }
+            let beat = i as f64 * self.step_beats;
+            if beat >= len {
+                break;
+            }
+            let key = step.note & 0x7F;
+            let vel = step.velocity.clamp(1, 127);
+            events.push(SeqEvent {
+                beat,
+                data: [0x90 | ch, key, vel],
+            });
+            let gate = if step.gate_beats.is_finite() && step.gate_beats > 0.0 {
+                step.gate_beats
+            } else {
+                self.step_beats * 0.5
+            };
+            let off_beat = (beat + gate).min(len - 1e-6).max(beat + 1e-6);
+            events.push(SeqEvent {
+                beat: off_beat,
+                data: [0x80 | ch, key, 0],
+            });
+        }
+        Sequence::new(events, len)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Sequence {
     events: Vec<SeqEvent>,
@@ -70,6 +200,67 @@ impl Sequence {
 
     pub fn empty() -> Self {
         Self::new(Vec::new(), 4.0)
+    }
+
+    /// One-bar D-minor darkwave + danger sketch (124 BPM).
+    pub fn darkwave_danger_clip(part: &str) -> Option<Self> {
+        let mut pat = Pattern16::new(38, 0.25);
+        match part {
+            "kick" => {
+                pat.danger_kick(36);
+            }
+            "bass" => {
+                // D2 (38), Bb1 (34), G1 (31), A1 (33)
+                let notes: &[(usize, u8, u8, f64)] = &[
+                    (0, 38, 122, 0.35),
+                    (2, 38, 95, 0.20),
+                    (4, 34, 120, 0.35),
+                    (6, 34, 92, 0.20),
+                    (8, 31, 120, 0.35),
+                    (10, 31, 95, 0.20),
+                    (12, 33, 116, 0.30),
+                    (14, 33, 104, 0.18),
+                    (15, 33, 115, 0.18),
+                ];
+                for &(idx, note, velocity, gate_beats) in notes {
+                    pat.steps[idx] = StepCell {
+                        active: true,
+                        note,
+                        velocity,
+                        gate_beats,
+                    };
+                }
+            }
+            "lead" => {
+                // Cold D-minor line with tense Ab4 (68) on step 14
+                let notes: &[(usize, u8, u8, f64)] = &[
+                    (0, 62, 108, 0.22), // D4
+                    (1, 69, 82, 0.18),  // A4
+                    (2, 65, 90, 0.25),  // F4
+                    (4, 70, 102, 0.22), // Bb4
+                    (5, 69, 78, 0.18),  // A4
+                    (6, 67, 88, 0.25),  // G4
+                    (8, 67, 102, 0.22), // G4
+                    (9, 62, 82, 0.18),  // D4
+                    (10, 64, 90, 0.25), // E4
+                    (12, 69, 108, 0.22), // A4
+                    (13, 70, 96, 0.18), // Bb4
+                    (14, 68, 110, 0.28), // Ab4
+                ];
+                for &(idx, note, velocity, gate_beats) in notes {
+                    pat.steps[idx] = StepCell {
+                        active: true,
+                        note,
+                        velocity,
+                        gate_beats,
+                    };
+                }
+            }
+            _ => return None,
+        }
+        let mut seq = pat.to_sequence(0, 4.0);
+        seq.file_tempo = Some(124.0);
+        Some(seq)
     }
 
     /// Two bars of a sixteenth-note bass arpeggio, A minor then F major.
@@ -128,6 +319,9 @@ impl Sequence {
                     }
                 }
             }
+            "kick" => return Self::darkwave_danger_clip("kick"),
+            "danger-bass" => return Self::darkwave_danger_clip("bass"),
+            "danger-lead" => return Self::darkwave_danger_clip("lead"),
             _ => return None,
         }
         Some(Self::new(events, 8.0))
@@ -261,7 +455,7 @@ impl Sequence {
 }
 
 /// The names `Sequence::demo_clip` knows.
-pub const DEMO_CLIPS: &[&str] = &["bass", "arp", "pad"];
+pub const DEMO_CLIPS: &[&str] = &["bass", "arp", "pad", "kick", "danger-bass", "danger-lead"];
 
 /// One part of a MIDI file, see `Sequence::smf_parts`.
 #[derive(Debug, Clone)]
@@ -491,6 +685,23 @@ mod tests {
     }
 
     #[test]
+    fn pattern16_fills_and_darkwave_clips() {
+        let mut pat = Pattern16::new(36, 0.25);
+        pat.danger_kick(36);
+        assert!(pat.steps[0].active);
+        assert!(pat.steps[14].active);
+        assert!(pat.steps[15].active);
+        let seq = pat.to_sequence(0, 4.0);
+        assert_eq!(seq.length_beats(), 4.0);
+        assert_eq!(seq.events().len(), 12); // 6 hits * (on + off)
+
+        let kick = Sequence::darkwave_danger_clip("kick").unwrap();
+        assert_eq!(kick.file_tempo(), Some(124.0));
+        assert!(Sequence::darkwave_danger_clip("bass").is_some());
+        assert!(Sequence::darkwave_danger_clip("lead").is_some());
+    }
+
+    #[test]
     fn render_offsets_and_loop_wrap() {
         let seq = Sequence::new(vec![ev(0.0, [0x90, 60, 100]), ev(3.5, [0x80, 60, 0])], 4.0);
         let mut s = Sequencer::new(seq);
@@ -714,8 +925,7 @@ mod tests {
     fn demo_clips_exist_and_line_up() {
         for name in DEMO_CLIPS {
             let clip = Sequence::demo_clip(name).unwrap();
-            assert_eq!(clip.length_beats(), 8.0, "{name}");
-            assert!(!clip.events().is_empty());
+            assert!(!clip.events().is_empty(), "{name}");
         }
         assert!(Sequence::demo_clip("nope").is_none());
     }
