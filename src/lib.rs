@@ -55,6 +55,12 @@ unsafe extern "C" {
     fn runedsp_set_env_velocity_to_attack(handle: *mut c_void, amount: f32);
     fn runedsp_set_env_loop(handle: *mut c_void, enabled: bool);
     fn runedsp_set_env_amount(handle: *mut c_void, amount: f32);
+
+    fn runedsp_set_kick_punch_hz(handle: *mut c_void, hz: f32);
+    fn runedsp_set_kick_punch_ms(handle: *mut c_void, ms: f32);
+    fn runedsp_set_kick_body_hz(handle: *mut c_void, hz: f32);
+    fn runedsp_set_kick_body_ms(handle: *mut c_void, ms: f32);
+    fn runedsp_set_kick_click(handle: *mut c_void, amount: f32);
     
     fn runedsp_set_chorus_rate(handle: *mut c_void, rate: f32);
     fn runedsp_set_chorus_depth(handle: *mut c_void, depth: f32);
@@ -136,6 +142,12 @@ struct RuneParams {
     #[id = "env_velocity_to_attack"] pub env_velocity_to_attack: FloatParam,
     #[id = "env_loop"] pub env_loop: BoolParam,
     #[id = "env_amount"] pub env_amount: FloatParam,
+
+    #[id = "kick_punch_hz"] pub kick_punch_hz: FloatParam,
+    #[id = "kick_punch_ms"] pub kick_punch_ms: FloatParam,
+    #[id = "kick_body_hz"] pub kick_body_hz: FloatParam,
+    #[id = "kick_body_ms"] pub kick_body_ms: FloatParam,
+    #[id = "kick_click"] pub kick_click: FloatParam,
     
     #[id = "chorus_enabled"] pub chorus_enabled: BoolParam,
     #[id = "chorus_rate"] pub chorus_rate: FloatParam,
@@ -181,6 +193,12 @@ impl Default for RuneParams {
             env_attack_shape: EnumParam::new("Env Attack Shape", CurveShape::Exponential),
             env_velocity_to_attack: FloatParam::new("Vel → Attack", 0.0, FloatRange::Linear { min: -1.0, max: 1.0 }),
             env_loop: BoolParam::new("Env Loop", false),
+
+            kick_punch_hz: FloatParam::new("Kick Punch Hz", 0.0, FloatRange::Linear { min: 0.0, max: 1200.0 }).with_unit(" Hz"),
+            kick_punch_ms: FloatParam::new("Kick Punch Time", 12.0, FloatRange::Linear { min: 1.0, max: 50.0 }).with_unit(" ms"),
+            kick_body_hz: FloatParam::new("Kick Body Hz", 0.0, FloatRange::Linear { min: 0.0, max: 300.0 }).with_unit(" Hz"),
+            kick_body_ms: FloatParam::new("Kick Body Time", 85.0, FloatRange::Linear { min: 10.0, max: 250.0 }).with_unit(" ms"),
+            kick_click: FloatParam::new("Kick Click", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
             
             chorus_enabled: BoolParam::new("Chorus Enable", true),
             chorus_rate: FloatParam::new("Chorus Rate", 0.3, FloatRange::Skewed { min: 0.05, max: 3.0, factor: 0.4 }).with_unit(" Hz"),
@@ -273,7 +291,6 @@ impl Plugin for RuneDsp {
 
         let p = &self.params;
 
-        
         unsafe {
             runedsp_set_cutoff(handle, p.cutoff.value());
             runedsp_set_resonance(handle, p.resonance.value());
@@ -308,6 +325,12 @@ impl Plugin for RuneDsp {
             runedsp_set_env_attack_shape(handle, shape_u8);
             runedsp_set_env_velocity_to_attack(handle, p.env_velocity_to_attack.value());
             runedsp_set_env_loop(handle, p.env_loop.value());
+
+            runedsp_set_kick_punch_hz(handle, p.kick_punch_hz.value());
+            runedsp_set_kick_punch_ms(handle, p.kick_punch_ms.value());
+            runedsp_set_kick_body_hz(handle, p.kick_body_hz.value());
+            runedsp_set_kick_body_ms(handle, p.kick_body_ms.value());
+            runedsp_set_kick_click(handle, p.kick_click.value());
             
             runedsp_set_chorus_enabled(handle, p.chorus_enabled.value());
             runedsp_set_chorus_rate(handle, p.chorus_rate.value());

@@ -4,7 +4,7 @@
 //! empty part of a lane puts an empty one-bar clip there.
 
 use super::*;
-use crate::project::{ItemSpec, to_ticks};
+use crate::project::{ClipSpec, ItemSpec, to_ticks};
 use eframe::egui::{CursorIcon, PointerButton};
 
 /// How near an edge, in pixels, a drag changes the length instead.

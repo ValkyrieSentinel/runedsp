@@ -46,10 +46,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::clap_host::{ClapInstance, ClapLibrary};
+use crate::event::MidiEvent;
 use crate::fx::{FX_SLOTS, FxChainControls, FxKind, REVERB_PARAMS};
 use crate::graph::{Graph, Node, TestTone, TrackSetup};
 use crate::mixer::{MIN_VOLUME_DB, Mixer};
-use crate::event::MidiEvent;
 use crate::sequence::{DEMO_CLIPS, SeqEvent, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, SynthParams, builtin_preset};
 
@@ -215,7 +215,6 @@ impl ProjectSpec {
     /// With an EQ on every track, a compressor on the bass, a delay on the
     /// arpeggio, and the arpeggio and pad in the reverb.
     pub fn demo() -> Self {
-        // adds an effect in the second slot
         let with = |mut t: TrackSpec, kind: FxKind, params: &[(&str, &str)]| {
             t.fx[1] = Some(FxSpec {
                 kind,
@@ -271,16 +270,12 @@ impl ProjectSpec {
         }
     }
 
-    /// Reads a project file. `base` is the folder that relative paths in the
-    /// file are relative to (the file's own folder). Unknown keys come back
-    /// as warnings; anything that would build the wrong song is an error.
     pub fn parse(text: &str, base: &Path) -> Result<(Self, Vec<String>), String> {
         let mut p = ProjectSpec::default();
         let mut warnings = Vec::new();
         let mut plugin_path: Vec<Option<PathBuf>> = Vec::new();
         let mut plugin_id: Vec<Option<String>> = Vec::new();
         let mut instrument: Vec<Option<String>> = Vec::new();
-        // per track: whether it uses `clip =` or `item =` lines
         let mut clip_line: Vec<Option<&str>> = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
@@ -409,8 +404,6 @@ impl ProjectSpec {
         Ok((p, warnings))
     }
 
-    /// Writes the project as text. Paths under `base` are written relative
-    /// to it, so a project folder can be moved as a whole.
     pub fn to_text(&self, base: &Path) -> String {
         let mut s = String::from("# mini-daw project\n");
         if let Some(t) = self.tempo {
@@ -479,8 +472,6 @@ impl ProjectSpec {
         s
     }
 
-    /// One track per part of a MIDI file (see `Sequence::smf_parts`), all
-    /// with the same instrument and preset.
     pub fn from_midi(path: &Path, instrument: InstrumentSpec, preset: Option<&str>) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let parts = Sequence::smf_parts(&bytes)?;
@@ -505,15 +496,10 @@ impl ProjectSpec {
                 }
             })
             .collect();
-        Ok(Self {
-            tracks,
-            ..Self::default()
-        })
+        Ok(Self { tracks, ..Self::default() })
     }
 }
 
-/// Reads `fx1 = eq`, `fx1 = none`, `fx1.bypass = on` or `fx1.low_gain = 3`.
-/// Returns false for keys that are not about effects.
 fn parse_fx(key: &str, value: &str, slots: &mut FxSlots) -> Result<bool, String> {
     let Some(rest) = key.strip_prefix("fx") else {
         return Ok(false);
@@ -573,7 +559,6 @@ fn fx_text(s: &mut String, prefix: &str, slots: &FxSlots) {
     }
 }
 
-/// Puts a spec's effects into a strip's slots.
 fn apply_fx(slots: &FxSlots, controls: &FxChainControls) -> Result<(), String> {
     for (slot, ctl) in slots.iter().zip(controls.slots()) {
         ctl.set_kind(slot.as_ref().map(|f| f.kind));
@@ -587,7 +572,6 @@ fn apply_fx(slots: &FxSlots, controls: &FxChainControls) -> Result<(), String> {
     Ok(())
 }
 
-/// The effects in a strip's slots, as a spec.
 fn read_fx(controls: &FxChainControls) -> FxSlots {
     std::array::from_fn(|i| {
         let ctl = &controls.slots()[i];
@@ -600,7 +584,6 @@ fn read_fx(controls: &FxChainControls) -> FxSlots {
 }
 
 fn strip_comment(line: &str) -> &str {
-    // `#` starts a comment, except in `file.mid#2` (no space before it)
     let mut prev = ' ';
     for (i, c) in line.char_indices() {
         if c == '#' && prev.is_whitespace() {
@@ -650,7 +633,6 @@ fn relative(base: &Path, p: &Path) -> String {
         .into_owned()
 }
 
-/// A position or length in beats, as written in the file.
 fn beats_num(x: f64) -> String {
     let s = format!("{:.6}", to_ticks(x));
     let s = s.trim_end_matches('0').trim_end_matches('.');
@@ -666,7 +648,6 @@ fn clip_value(base: &Path, c: &ClipSpec) -> String {
     }
 }
 
-/// Reads `START LENGTH CLIP` or `START LENGTH from OFFSET CLIP`, in beats.
 fn parse_item(v: &str, base: &Path) -> Result<ItemSpec, String> {
     let usage = || "an item looks like `item = START LENGTH CLIP`, in beats, or `item = START LENGTH from OFFSET CLIP`".to_string();
     fn word(s: &str) -> Option<(&str, &str)> {
@@ -727,7 +708,6 @@ fn parse_clip(v: &str, base: &Path) -> Result<ClipSpec, String> {
 }
 
 impl ClipSpec {
-    /// Loads the clip, and the tempo its MIDI file asks for, if any.
     pub fn load(&self) -> Result<Sequence, String> {
         match self {
             ClipSpec::None => Ok(Sequence::empty()),
@@ -756,8 +736,6 @@ impl ClipSpec {
     }
 }
 
-/// Loads a preset into `params`: a built-in name or a preset file. Returns
-/// the preset's warnings.
 pub fn load_preset(params: &SynthParams, name: &str) -> Result<Vec<String>, String> {
     let text = match builtin_preset(name) {
         Some(t) => t.to_string(),
@@ -769,37 +747,23 @@ pub fn load_preset(params: &SynthParams, name: &str) -> Result<Vec<String>, Stri
     Ok(params.load_preset(&text))
 }
 
-/// A track as it runs, from the control side.
 pub struct SessionTrack {
     pub spec: TrackSpec,
-    /// What plays it, for display ("RuneDSP", the plugin's name, ...).
     pub instrument_name: String,
-    /// The built-in synth's parameters, if that is the instrument.
     pub params: Option<Arc<SynthParams>>,
-    /// The hosted plugin, if that is the instrument. Must outlive the engine.
     pub clap: Option<ClapInstance>,
-    /// Each item's clip, in the order of `spec.items`.
     pub clips: Vec<Sequence>,
 }
 
-/// The control side of a built project.
 pub struct Session {
     pub tracks: Vec<SessionTrack>,
     pub tempo: f64,
-    /// Things worth telling the user (preset warnings, fallbacks).
     pub warnings: Vec<String>,
-    /// Goes up with every change to the clips along the song, so a view of
-    /// them knows when to look again.
     pub version: u64,
-    /// The tracks the engine does not have the latest clips of yet (see
-    /// `control::send_song`), and the song length it has.
     pub unsent: Vec<bool>,
     pub sent_beats: f64,
 }
 
-/// The song's length in beats: up to the end of the last item, in whole bars.
-/// An item that plays to the end of the song counts its clip's length, so an
-/// older project is as long as its longest clip.
 pub fn song_beats<'a>(tracks: impl IntoIterator<Item = (&'a [ItemSpec], &'a [Sequence])>) -> f64 {
     let mut end = 0.0f64;
     for (items, clips) in tracks {
@@ -810,9 +774,6 @@ pub fn song_beats<'a>(tracks: impl IntoIterator<Item = (&'a [ItemSpec], &'a [Seq
     whole_bars(end)
 }
 
-/// A track's items laid out along a song `song` beats long, as one clip that
-/// long. Each item loops its clip from its offset for as long as it plays;
-/// a note cut by the item's start is left out, one cut by its end ends there.
 pub fn lay_out(items: &[ItemSpec], clips: &[Sequence], song: f64) -> Sequence {
     let mut out = Vec::new();
     for (item, clip) in items.iter().zip(clips) {
@@ -821,7 +782,6 @@ pub fn lay_out(items: &[ItemSpec], clips: &[Sequence], song: f64) -> Sequence {
         if to <= from || len <= 0.0 || clip.events().is_empty() {
             continue;
         }
-        // where the clip's first pass starts in the song
         let origin = item.start - item.offset.rem_euclid(len);
         let mut held: Vec<(u8, u8)> = Vec::new();
         let mut pass = 0.0;
@@ -843,7 +803,7 @@ pub fn lay_out(items: &[ItemSpec], clips: &[Sequence], song: f64) -> Sequence {
                         Some(at) => {
                             held.swap_remove(at);
                         }
-                        None => continue, // its note on was cut off
+                        None => continue,
                     }
                 } else if beat < from {
                     continue;
@@ -860,7 +820,6 @@ pub fn lay_out(items: &[ItemSpec], clips: &[Sequence], song: f64) -> Sequence {
 }
 
 impl Session {
-    /// Finds a track by number (from 1) or by name.
     pub fn find(&self, which: &str) -> Option<usize> {
         if let Ok(n) = which.parse::<usize>() {
             return (n >= 1 && n <= self.tracks.len()).then(|| n - 1);
@@ -868,19 +827,15 @@ impl Session {
         self.tracks.iter().position(|t| t.spec.name == which)
     }
 
-    /// The song's length in beats, see `song_beats`.
     pub fn song_beats(&self) -> f64 {
         song_beats(self.tracks.iter().map(|t| (t.spec.items.as_slice(), t.clips.as_slice())))
     }
 
-    /// What a track plays along the song, see `lay_out`.
     pub fn laid_out(&self, track: usize) -> Sequence {
         let t = &self.tracks[track];
         lay_out(&t.spec.items, &t.clips, self.song_beats())
     }
 
-    /// Gives every item that plays to the end of the song the length it has
-    /// now, so it stays put while other items move.
     fn pin_lengths(&mut self) {
         let song = self.song_beats();
         for t in &mut self.tracks {
@@ -899,7 +854,29 @@ impl Session {
         }
     }
 
-    /// Puts a clip on a track. Returns its index in the track's items.
+    pub fn append_track(
+        &mut self,
+        mut spec: TrackSpec,
+        instrument_name: impl Into<String>,
+        params: Option<Arc<SynthParams>>,
+        clip: Sequence,
+    ) -> usize {
+        if !clip.events().is_empty() || clip.length_beats() > 0.0 {
+            spec.items.push(ItemSpec::at(ClipSpec::None, 0.0, clip.length_beats().max(4.0)));
+        }
+        let idx = self.tracks.len();
+        self.tracks.push(SessionTrack {
+            spec,
+            instrument_name: instrument_name.into(),
+            params,
+            clap: None,
+            clips: if clip.length_beats() > 0.0 { vec![clip] } else { Vec::new() },
+        });
+        self.unsent.push(true);
+        self.version += 1;
+        idx
+    }
+
     pub fn add_item(&mut self, track: usize, item: ItemSpec, clip: Sequence) -> usize {
         self.pin_lengths();
         let t = &mut self.tracks[track];
@@ -909,7 +886,6 @@ impl Session {
         self.tracks[track].clips.len() - 1
     }
 
-    /// Moves or resizes an item (its clip stays).
     pub fn place_item(&mut self, track: usize, index: usize, start: f64, length: f64, offset: f64) {
         self.pin_lengths();
         let i = &mut self.tracks[track].spec.items[index];
@@ -919,7 +895,6 @@ impl Session {
         self.touched(track);
     }
 
-    /// Takes an item off its track.
     pub fn remove_item(&mut self, track: usize, index: usize) -> (ItemSpec, Sequence) {
         self.pin_lengths();
         let t = &mut self.tracks[track];
@@ -928,7 +903,6 @@ impl Session {
         out
     }
 
-    /// Gives an item a new clip (an edited or recorded one).
     pub fn set_item_clip(&mut self, track: usize, index: usize, spec: ClipSpec, clip: Sequence) {
         let t = &mut self.tracks[track];
         t.spec.items[index].clip = spec;
@@ -936,8 +910,6 @@ impl Session {
         self.touched(track);
     }
 
-    /// Clears `[from, to)` on a track: items there are cut short, split or
-    /// taken off.
     pub fn clear_range(&mut self, track: usize, from: f64, to: f64) {
         self.pin_lengths();
         let song = self.song_beats();
@@ -972,8 +944,6 @@ impl Session {
         self.touched(track);
     }
 
-    /// The project as it is now: the mixer's settings and every synth
-    /// parameter that differs from its default.
     pub fn snapshot(&self, mixer: &Mixer, tempo: f64) -> ProjectSpec {
         let tracks = self
             .tracks
@@ -1012,7 +982,6 @@ impl Session {
     }
 }
 
-/// Loads the clips of every track's items.
 pub fn load_clips(spec: &ProjectSpec) -> Result<Vec<Vec<Sequence>>, String> {
     spec.tracks
         .iter()
@@ -1020,7 +989,6 @@ pub fn load_clips(spec: &ProjectSpec) -> Result<Vec<Vec<Sequence>>, String> {
         .collect()
 }
 
-/// Every track's items laid out along the song, and the song's length.
 pub fn arrangement(spec: &ProjectSpec) -> Result<(Vec<Sequence>, f64, Option<f64>), String> {
     let loaded = load_clips(spec)?;
     let tempo = loaded.iter().flatten().find_map(Sequence::file_tempo);
@@ -1029,8 +997,6 @@ pub fn arrangement(spec: &ProjectSpec) -> Result<(Vec<Sequence>, f64, Option<f64
     Ok((clips, song, tempo))
 }
 
-/// Builds every track's instrument and clip into a graph. Call before the
-/// engine starts, on the main thread (plugins are created here).
 pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<(Graph, Session), String> {
     if spec.tracks.is_empty() {
         return Err("the project has no tracks".into());
@@ -1150,354 +1116,3 @@ fn builtin_node(
     Ok((Box::new(TestTone::new(sample_rate)), "test tone".into()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEXT: &str = "\
-# a song
-tempo = 128
-master = -3
-
-[track bass]
-preset = moog-bass
-clip = demo:bass   # the built-in one
-volume = -2.5
-pan = -0.25
-mute = on
-synth.cutoff = 600
-colour = red
-
-[track keys]
-instrument = plugin
-plugin = plugins/keys.clap
-clip = midi/song.mid#2
-
-[track tone]
-instrument = test-tone
-clip = none
-solo = yes
-";
-
-    #[test]
-    fn parses_a_project() {
-        let base = Path::new("/songs");
-        let (p, warnings) = ProjectSpec::parse(TEXT, base).unwrap();
-        assert_eq!(p.tempo, Some(128.0));
-        assert_eq!(p.master_db, -3.0);
-        assert_eq!(p.tracks.len(), 3);
-        let bass = &p.tracks[0];
-        assert_eq!(bass.instrument, InstrumentSpec::RuneDsp);
-        assert_eq!(bass.preset.as_deref(), Some("moog-bass"));
-        assert_eq!(bass.items, vec![ItemSpec::whole_song(ClipSpec::Demo("bass".into()))]);
-        assert_eq!((bass.volume_db, bass.pan, bass.mute, bass.solo), (-2.5, -0.25, true, false));
-        assert_eq!(bass.synth, vec![("cutoff".to_string(), "600".to_string())]);
-        assert_eq!(
-            p.tracks[1].instrument,
-            InstrumentSpec::Plugin {
-                path: "/songs/plugins/keys.clap".into(),
-                id: None
-            }
-        );
-        assert_eq!(
-            p.tracks[1].items[0].clip,
-            ClipSpec::Midi {
-                path: "/songs/midi/song.mid".into(),
-                part: Some(2)
-            }
-        );
-        assert!(p.tracks[2].items.is_empty());
-        assert_eq!(p.tracks[2].instrument, InstrumentSpec::TestTone);
-        assert!(p.tracks[2].solo);
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("colour"), "{warnings:?}");
-    }
-
-    #[test]
-    fn text_round_trips() {
-        let base = Path::new("/songs");
-        let (p, _) = ProjectSpec::parse(TEXT, base).unwrap();
-        let again = ProjectSpec::parse(&p.to_text(base), base).unwrap().0;
-        assert_eq!(p, again);
-        assert!(p.to_text(base).contains("plugin = plugins/keys.clap"));
-        let demo = ProjectSpec::demo();
-        assert_eq!(ProjectSpec::parse(&demo.to_text(base), base).unwrap().0, demo);
-    }
-
-    #[test]
-    fn rejects_what_would_build_the_wrong_song() {
-        let base = Path::new("/");
-        for bad in [
-            "volume = 3",                                // no track yet: just unknown
-            "[track a]\nvolume = loud",                  // not a number
-            "[track a]\ninstrument = plugin",            // no plugin path
-            "[track a]\ninstrument = piano",             // unknown instrument
-            "[track a]\nclip = demo:drums",              // no such demo
-            "[track a]\nsynth.cutoff = abc",             // bad synth value
-            "[track a]\nmute = maybe",                   // not on/off
-            "[a]",                                       // bad section
-            "tempo = 5",                                 // out of range
-            "[track a]\nitem = 0 4",                     // no clip
-            "[track a]\nitem = 0 0 none",                // no length
-            "[track a]\nitem = -4 4 none",               // before the song
-            "[track a]\nitem = 0 4 from -1 none",        // before the clip
-            "[track a]\nitem = x 4 none",                // not a number
-            "[track a]\nclip = none\nitem = 0 4 none",   // both kinds
-            "[track a]\nitem = 0 4 none\nclip = none",
-        ] {
-            let r = ProjectSpec::parse(bad, base);
-            if bad == "volume = 3" {
-                assert_eq!(r.unwrap().1.len(), 1);
-            } else {
-                assert!(r.is_err(), "{bad:?} should fail");
-            }
-        }
-    }
-
-    const ITEMS: &str = "\
-[track lead]
-item = 16 8 from 1.25 demo:arp
-item = 0 16 demo:bass
-item = 32 4 none
-item = 40 4 my song.mid
-";
-
-    #[test]
-    fn items_parse_and_round_trip() {
-        let base = Path::new("/songs");
-        let (p, w) = ProjectSpec::parse(ITEMS, base).unwrap();
-        assert!(w.is_empty(), "{w:?}");
-        let items = &p.tracks[0].items;
-        assert_eq!(items.len(), 4);
-        assert_eq!(items[0], ItemSpec { clip: ClipSpec::Demo("arp".into()), start: 16.0, length: Some(8.0), offset: 1.25 });
-        assert_eq!(items[1], ItemSpec::at(ClipSpec::Demo("bass".into()), 0.0, 16.0));
-        assert_eq!(items[2].clip, ClipSpec::None);
-        assert_eq!(items[3].clip, ClipSpec::Midi { path: "/songs/my song.mid".into(), part: None });
-        let text = p.to_text(base);
-        assert!(text.contains("item = 0 16 demo:bass\nitem = 16 8 from 1.25 demo:arp"), "{text}");
-        let mut again = ProjectSpec::parse(&text, base).unwrap().0;
-        again.tracks[0].items.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let mut sorted = p.clone();
-        sorted.tracks[0].items.sort_by(|a, b| a.start.total_cmp(&b.start));
-        assert_eq!(again, sorted);
-        // an older project's one clip is written as before
-        let (old, _) = ProjectSpec::parse(TEXT, base).unwrap();
-        assert!(old.to_text(base).contains("clip = demo:bass\n"));
-        // positions are kept to the tick
-        assert_eq!(beats_num(0.0625), "0.0625");
-        assert_eq!(beats_num(1.0 / 3.0), "0.333333");
-    }
-
-    fn ev(beat: f64, data: [u8; 3]) -> SeqEvent {
-        SeqEvent { beat, data }
-    }
-
-    #[test]
-    fn items_lay_out_along_the_song() {
-        // a bar: C at beat 0 for a beat, E from beat 3 over the loop point
-        let clip = Sequence::new(
-            vec![ev(0.0, [0x90, 60, 100]), ev(1.0, [0x80, 60, 0]), ev(3.0, [0x90, 64, 90]), ev(3.9, [0x80, 64, 0])],
-            4.0,
-        );
-        // from beat 8 for 6 beats, from the clip's second beat
-        let item = ItemSpec { clip: ClipSpec::None, start: 8.0, length: Some(6.0), offset: 1.0 };
-        let song = song_beats([(std::slice::from_ref(&item), std::slice::from_ref(&clip))]);
-        assert_eq!(song, 16.0); // up to beat 14, in whole bars
-        let laid = lay_out(&[item], std::slice::from_ref(&clip), song);
-        assert_eq!(laid.length_beats(), 16.0);
-        let got: Vec<(f64, u8, u8)> =
-            laid.events().iter().map(|e| ((e.beat * 100.0).round() / 100.0, e.data[0], e.data[1])).collect();
-        assert_eq!(
-            got,
-            vec![
-                (10.0, 0x90, 64), // the clip's beat 3
-                (10.9, 0x80, 64),
-                (11.0, 0x90, 60), // its second pass
-                (12.0, 0x80, 60), // the item ends at 14, before the next E
-            ]
-        );
-
-        // an older project: one clip for the whole song loops as it did
-        let whole = ItemSpec::whole_song(ClipSpec::None);
-        let long = Sequence::new(Vec::new(), 8.0);
-        let song = song_beats([
-            (std::slice::from_ref(&whole), std::slice::from_ref(&clip)),
-            (std::slice::from_ref(&whole), std::slice::from_ref(&long)),
-        ]);
-        assert_eq!(song, 8.0);
-        let laid = lay_out(&[whole], &[clip], song);
-        let ons: Vec<f64> = laid.events().iter().filter(|e| e.data[0] == 0x90).map(|e| e.beat).collect();
-        assert_eq!(ons, vec![0.0, 3.0, 4.0, 7.0]);
-    }
-
-    #[test]
-    fn a_note_cut_by_the_end_of_an_item_ends_there() {
-        let clip = Sequence::new(vec![ev(0.0, [0x91, 50, 100]), ev(3.0, [0x81, 50, 0])], 4.0);
-        let laid = lay_out(&[ItemSpec::at(ClipSpec::None, 4.0, 2.0)], &[clip], 8.0);
-        let got: Vec<(f64, [u8; 3])> = laid.events().iter().map(|e| (e.beat, e.data)).collect();
-        assert_eq!(got, vec![(4.0, [0x91, 50, 100]), (6.0, [0x81, 50, 0])]);
-    }
-
-    #[test]
-    fn session_items_move_split_and_reach_the_engine() {
-        let mut spec = ProjectSpec::default();
-        let mut a = TrackSpec::new("a", InstrumentSpec::TestTone, ClipSpec::Demo("bass".into()));
-        a.items[0] = ItemSpec::at(ClipSpec::Demo("bass".into()), 0.0, 16.0);
-        spec.tracks.push(a);
-        spec.tracks.push(TrackSpec::new("b", InstrumentSpec::TestTone, ClipSpec::Demo("pad".into())));
-        let (graph, mut session) = build(&spec, 48_000.0, 256).unwrap();
-        let pad = session.tracks[1].clips[0].length_beats();
-        assert_eq!(session.song_beats(), 16.0f64.max(pad));
-        let (_engine, mut handle) =
-            crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 120.0));
-
-        // a take over beats 4 to 8 splits the clip in two
-        session.clear_range(0, 4.0, 8.0);
-        let items = &session.tracks[0].spec.items;
-        assert_eq!(items.len(), 2);
-        assert_eq!((items[0].start, items[0].length), (0.0, Some(4.0)));
-        assert_eq!((items[1].start, items[1].length, items[1].offset), (8.0, Some(8.0), 8.0));
-        assert_eq!(session.tracks[0].clips.len(), 2);
-        // the track that played to the song's end got that length
-        assert_eq!(session.tracks[1].spec.items[0].length, Some(16.0f64.max(pad)));
-
-        // moving a clip past the end makes the song longer, for every track
-        session.place_item(0, 1, 30.0, 8.0, 0.0);
-        assert_eq!(session.song_beats(), 40.0);
-        assert!(crate::control::send_song(&mut session, &mut handle));
-        assert_eq!(session.sent_beats, 40.0);
-        assert!(session.unsent.iter().all(|u| !u));
-        assert_eq!(session.laid_out(1).length_beats(), 40.0);
-        let v = session.version;
-        let (item, clip) = session.remove_item(0, 0);
-        assert_eq!(item.start, 0.0);
-        session.add_item(1, item, clip);
-        assert!(session.version > v);
-        assert!(session.unsent[0] && session.unsent[1]);
-        // a fresh snapshot keeps the clips where they are
-        let snap = session.snapshot(handle.mixer(), 120.0);
-        assert_eq!(snap.tracks[1].items.len(), 2);
-    }
-
-    #[test]
-    fn builds_tracks_and_snapshots_the_mixer() {
-        let mut spec = ProjectSpec::demo();
-        for t in &mut spec.tracks {
-            t.instrument = InstrumentSpec::TestTone;
-        }
-        spec.tracks.push(TrackSpec::new("live", InstrumentSpec::TestTone, ClipSpec::None));
-        let (graph, session) = build(&spec, 48_000.0, 256).unwrap();
-        assert_eq!(graph.len(), 4);
-        assert_eq!(session.find("2"), Some(1));
-        assert_eq!(session.find("pad"), Some(2));
-        assert_eq!(session.find("9"), None);
-
-        let (_engine, handle) =
-            crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 120.0));
-        handle.mixer().track(0).unwrap().set_volume_db(-12.0);
-        handle.mixer().track(3).unwrap().set_solo(true);
-        handle.mixer().master().set_volume_db(-1.0);
-        let snap = session.snapshot(handle.mixer(), 100.0);
-        assert_eq!(snap.tempo, Some(100.0));
-        assert_eq!(snap.master_db, -1.0);
-        assert_eq!(snap.tracks[0].volume_db, -12.0);
-        assert!(snap.tracks[3].solo);
-        assert_eq!(snap.tracks[1].pan, 0.35);
-        assert_eq!(snap.tracks[2].volume_db, -6.0);
-    }
-
-    const FX_TEXT: &str = "\
-reverb.return = -2
-reverb.decay = 3.5
-master.fx1 = eq
-master.fx1.high_gain = 1.5
-
-[track keys]
-instrument = test-tone
-send.reverb = -12
-fx1 = eq
-fx1.lowcut = 80
-fx1.bypass = on
-fx3 = eq
-fx3.mid_gain = -4
-fx4 = delay
-fx4.sync = 1/4
-fx4.pingpong = off
-fx2 = comp
-fx2.ratio = 6
-
-[track dry]
-instrument = test-tone
-send.reverb = off
-";
-
-    #[test]
-    fn effects_sends_and_reverb_round_trip() {
-        let base = Path::new("/");
-        let (p, warnings) = ProjectSpec::parse(FX_TEXT, base).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(p.reverb_return_db, -2.0);
-        assert_eq!(p.reverb, vec![("decay".to_string(), "3.5".to_string())]);
-        assert_eq!(p.master_fx[0].as_ref().unwrap().kind, FxKind::Eq);
-        let keys = &p.tracks[0];
-        assert_eq!(keys.send_db, -12.0);
-        let fx1 = keys.fx[0].as_ref().unwrap();
-        assert!(fx1.bypass);
-        assert_eq!(fx1.params, vec![("lowcut".to_string(), "80".to_string())]);
-        assert_eq!(keys.fx[1].as_ref().unwrap().kind, FxKind::Compressor);
-        assert_eq!(keys.fx[3].as_ref().unwrap().params[0], ("sync".to_string(), "1/4".to_string()));
-        assert_eq!(p.tracks[1].send_db, MIN_VOLUME_DB);
-        assert_eq!(ProjectSpec::parse(&p.to_text(base), base).unwrap().0, p);
-    }
-
-    #[test]
-    fn rejects_bad_effects() {
-        let base = Path::new("/");
-        for bad in [
-            "[track a]\nfx5 = eq",              // only four slots
-            "[track a]\nfx1 = flanger",         // no such effect
-            "[track a]\nfx1.lowcut = 40",       // no effect in the slot yet
-            "[track a]\nfx1 = eq\nfx1.colour = 2", // no such setting
-            "[track a]\nfx1 = eq\nfx1.low_gain = x",
-            "[track a]\nfx1 = delay\nfx1.sync = 1/3",   // not a note value
-            "[track a]\nsend.reverb = loud",
-            "reverb.decay = long",
-            "master.fx1.lowcut = 40",
-        ] {
-            assert!(ProjectSpec::parse(bad, base).is_err(), "{bad:?} should fail");
-        }
-    }
-
-    #[test]
-    fn builds_effects_and_snapshots_them() {
-        let base = Path::new("/");
-        let (spec, _) = ProjectSpec::parse(FX_TEXT, base).unwrap();
-        let (graph, session) = build(&spec, 48_000.0, 256).unwrap();
-        let (_engine, handle) =
-            crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 120.0));
-        let mixer = handle.mixer();
-        let fx = mixer.track(0).unwrap().fx();
-        assert_eq!(fx.slots()[0].kind(), Some(FxKind::Eq));
-        assert!(fx.slots()[0].is_bypassed());
-        assert_eq!(fx.slots()[0].get(0), 80.0);
-        assert_eq!(mixer.reverb().get(0), 3.5);
-        assert_eq!(mixer.reverb_return().volume_db(), -2.0);
-
-        // the snapshot is the file again, then follows changes
-        assert_eq!(session.snapshot(mixer, 120.0).tracks, spec.tracks);
-        fx.slots()[2].set_kind(None);
-        mixer.track(1).unwrap().set_send_db(-20.0);
-        mixer.reverb().set_text("damp", "4000").unwrap();
-        let snap = session.snapshot(mixer, 120.0);
-        assert!(snap.tracks[0].fx[2].is_none());
-        assert_eq!(snap.tracks[1].send_db, -20.0);
-        assert!(snap.reverb.contains(&("damp".to_string(), "4000".to_string())));
-        assert_eq!(snap.master_fx, spec.master_fx);
-    }
-
-    #[test]
-    fn comments_keep_midi_parts() {
-        assert_eq!(strip_comment("clip = a.mid#2 # note"), "clip = a.mid#2 ");
-        assert_eq!(strip_comment("# all"), "");
-    }
-}

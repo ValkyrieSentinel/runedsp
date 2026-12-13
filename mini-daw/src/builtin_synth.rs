@@ -41,6 +41,11 @@ unsafe extern "C" {
     fn runedsp_set_env_velocity_to_attack(handle: *mut c_void, v: f32);
     fn runedsp_set_env_loop(handle: *mut c_void, v: bool);
     fn runedsp_set_env_amount(handle: *mut c_void, v: f32);
+    fn runedsp_set_kick_punch_hz(handle: *mut c_void, v: f32);
+    fn runedsp_set_kick_punch_ms(handle: *mut c_void, v: f32);
+    fn runedsp_set_kick_body_hz(handle: *mut c_void, v: f32);
+    fn runedsp_set_kick_body_ms(handle: *mut c_void, v: f32);
+    fn runedsp_set_kick_click(handle: *mut c_void, v: f32);
     fn runedsp_set_chorus_rate(handle: *mut c_void, v: f32);
     fn runedsp_set_chorus_depth(handle: *mut c_void, v: f32);
     fn runedsp_set_chorus_feedback(handle: *mut c_void, v: f32);
@@ -94,6 +99,11 @@ const SETTERS: &[(&str, Setter)] = &[
     ("env_attack_shape", Setter::Byte(runedsp_set_env_attack_shape)),
     ("env_velocity_to_attack", Setter::Float(runedsp_set_env_velocity_to_attack)),
     ("env_loop", Setter::Bool(runedsp_set_env_loop)),
+    ("kick_punch_hz", Setter::Float(runedsp_set_kick_punch_hz)),
+    ("kick_punch_ms", Setter::Float(runedsp_set_kick_punch_ms)),
+    ("kick_body_hz", Setter::Float(runedsp_set_kick_body_hz)),
+    ("kick_body_ms", Setter::Float(runedsp_set_kick_body_ms)),
+    ("kick_click", Setter::Float(runedsp_set_kick_click)),
     ("chorus_enabled", Setter::Bool(runedsp_set_chorus_enabled)),
     ("chorus_rate", Setter::Float(runedsp_set_chorus_rate)),
     ("chorus_depth", Setter::Millis(runedsp_set_chorus_depth)),

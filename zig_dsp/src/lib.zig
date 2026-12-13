@@ -94,6 +94,37 @@ export fn runedsp_set_env_amount(handle: ?*anyopaque, amount: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setEnvAmount(amount);
 }
 
+export fn runedsp_set_kick_punch_hz(handle: ?*anyopaque, hz: f32) void {
+    if (handle) |ptr| {
+        const synth = @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
+        for (&synth.voices) |*slot| slot.voice.setKickPunchHz(hz);
+    }
+}
+export fn runedsp_set_kick_punch_ms(handle: ?*anyopaque, ms: f32) void {
+    if (handle) |ptr| {
+        const synth = @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
+        for (&synth.voices) |*slot| slot.voice.setKickPunchMs(ms);
+    }
+}
+export fn runedsp_set_kick_body_hz(handle: ?*anyopaque, hz: f32) void {
+    if (handle) |ptr| {
+        const synth = @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
+        for (&synth.voices) |*slot| slot.voice.setKickBodyHz(hz);
+    }
+}
+export fn runedsp_set_kick_body_ms(handle: ?*anyopaque, ms: f32) void {
+    if (handle) |ptr| {
+        const synth = @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
+        for (&synth.voices) |*slot| slot.voice.setKickBodyMs(ms);
+    }
+}
+export fn runedsp_set_kick_click(handle: ?*anyopaque, amount: f32) void {
+    if (handle) |ptr| {
+        const synth = @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
+        for (&synth.voices) |*slot| slot.voice.setKickClick(amount);
+    }
+}
+
 export fn runedsp_set_master_saturation(handle: ?*anyopaque, drive: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setMasterSaturation(drive);
 }

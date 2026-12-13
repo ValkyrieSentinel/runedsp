@@ -48,6 +48,77 @@ pub fn pan_gains(pan: f32) -> (f32, f32) {
     (left, right)
 }
 
+/// Lock-free sidechain parameters shared between control/GUI and audio threads.
+pub struct SidechainControls {
+    enabled: AtomicBool,
+    src_track: AtomicUsize,
+    dst_track: AtomicUsize,
+    amount: AtomicU32,
+    attack_ms: AtomicU32,
+    release_ms: AtomicU32,
+}
+
+impl Default for SidechainControls {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            src_track: AtomicUsize::new(0),
+            dst_track: AtomicUsize::new(0),
+            amount: AtomicU32::new(0.65f32.to_bits()),
+            attack_ms: AtomicU32::new(2.0f32.to_bits()),
+            release_ms: AtomicU32::new(90.0f32.to_bits()),
+        }
+    }
+}
+
+impl SidechainControls {
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_route(&self, src: usize, dst: usize, amount: f32, attack_ms: f32, release_ms: f32) {
+        self.src_track.store(src, Ordering::Relaxed);
+        self.dst_track.store(dst, Ordering::Relaxed);
+        if amount.is_finite() {
+            self.amount
+                .store(amount.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+        if attack_ms.is_finite() {
+            self.attack_ms
+                .store(attack_ms.clamp(0.1, 500.0).to_bits(), Ordering::Relaxed);
+        }
+        if release_ms.is_finite() {
+            self.release_ms
+                .store(release_ms.clamp(1.0, 2000.0).to_bits(), Ordering::Relaxed);
+        }
+        self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn src_track(&self) -> usize {
+        self.src_track.load(Ordering::Relaxed)
+    }
+
+    pub fn dst_track(&self) -> usize {
+        self.dst_track.load(Ordering::Relaxed)
+    }
+
+    pub fn amount(&self) -> f32 {
+        f32::from_bits(self.amount.load(Ordering::Relaxed))
+    }
+
+    pub fn attack_ms(&self) -> f32 {
+        f32::from_bits(self.attack_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn release_ms(&self) -> f32 {
+        f32::from_bits(self.release_ms.load(Ordering::Relaxed))
+    }
+}
+
 /// One channel strip.
 pub struct Strip {
     volume_db: AtomicU32,
@@ -180,16 +251,23 @@ pub struct Mixer {
     master: Strip,
     reverb_return: Strip,
     reverb: ReverbControls,
+    sidechain: SidechainControls,
     selected: AtomicUsize,
 }
 
 impl Mixer {
-    pub fn new(tracks: Vec<Strip>, master: Strip, reverb_return: Strip, reverb: ReverbControls) -> Self {
+    pub fn new(
+        tracks: Vec<Strip>,
+        master: Strip,
+        reverb_return: Strip,
+        reverb: ReverbControls,
+    ) -> Self {
         Self {
             tracks,
             master,
             reverb_return,
             reverb,
+            sidechain: SidechainControls::default(),
             selected: AtomicUsize::new(0),
         }
     }
@@ -202,6 +280,11 @@ impl Mixer {
     /// The reverb's own settings.
     pub fn reverb(&self) -> &ReverbControls {
         &self.reverb
+    }
+
+    /// Live sidechain controls shared with the audio graph.
+    pub fn sidechain(&self) -> &SidechainControls {
+        &self.sidechain
     }
 
     pub fn track(&self, index: usize) -> Option<&Strip> {

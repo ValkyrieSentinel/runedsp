@@ -20,6 +20,77 @@ pub const FilterType = enum {
     ladder,
 };
 
+/// Two-stage pitch sweep (punch + body) plus a short transient click/noise
+/// burst for punchy distorted kicks.
+pub const KickEnv = struct {
+    sample_rate: f32,
+    punch_level: f32 = 0.0,
+    body_level: f32 = 0.0,
+    click_level: f32 = 0.0,
+
+    punch_hz: f32 = 0.0,
+    punch_ms: f32 = 12.0,
+    body_hz: f32 = 0.0,
+    body_ms: f32 = 85.0,
+    click_amount: f32 = 0.0,
+    click_ms: f32 = 6.0,
+
+    punch_decay: f32 = 0.0,
+    body_decay: f32 = 0.0,
+    click_decay: f32 = 0.0,
+    rng: u32 = 0x9E37_79B9,
+
+    pub fn init(sample_rate: f32) KickEnv {
+        var self = KickEnv{ .sample_rate = sample_rate };
+        self.recalc();
+        return self;
+    }
+
+    pub fn recalc(self: *KickEnv) void {
+        const p_samples = @max(1.0, (self.punch_ms * 0.001) * self.sample_rate);
+        const b_samples = @max(1.0, (self.body_ms * 0.001) * self.sample_rate);
+        const c_samples = @max(1.0, (self.click_ms * 0.001) * self.sample_rate);
+
+        self.punch_decay = @exp(-1.0 / p_samples);
+        self.body_decay = @exp(-1.0 / b_samples);
+        self.click_decay = @exp(-1.0 / c_samples);
+    }
+
+    pub fn trigger(self: *KickEnv) void {
+        self.punch_level = 1.0;
+        self.body_level = 1.0;
+        self.click_level = 1.0;
+    }
+
+    pub fn isEnabled(self: *const KickEnv) bool {
+        return self.punch_hz > 0.0 or self.body_hz > 0.0 or self.click_amount > 0.0;
+    }
+
+    pub fn stepVector(self: *KickEnv, base_freq: f32) struct { freq: f32, click_sample: f32 } {
+        const freq = base_freq +
+            self.punch_hz * self.punch_level +
+            self.body_hz * self.body_level;
+
+        var click_acc: f32 = 0.0;
+        inline for (0..VECTOR_SIZE) |_| {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 17;
+            self.rng ^= self.rng << 5;
+            const noise = (@as(f32, @floatFromInt(self.rng >> 8)) / 8388608.0) - 1.0;
+            click_acc += noise * self.click_level * self.click_amount;
+
+            self.punch_level *= self.punch_decay;
+            self.body_level *= self.body_decay;
+            self.click_level *= self.click_decay;
+        }
+
+        return .{
+            .freq = std.math.clamp(freq, 20.0, 18_000.0),
+            .click_sample = click_acc / @as(f32, VECTOR_SIZE),
+        };
+    }
+};
+
 pub const Voice = struct {
     osc: wavetable.WavetableOsc,
     flt: filter.SvfFilter,
@@ -29,7 +100,9 @@ pub const Voice = struct {
     env: envelope.AdsrEnvelope,
     synth_lfo: lfo.Lfo,
     sub_osc: sub.SubOsc,
+    kick_env: KickEnv,
 
+    base_freq: f32,
     base_cutoff: f32,
     env_amount: f32,
     base_morph: f32,
@@ -61,7 +134,9 @@ pub const Voice = struct {
         self.env = envelope.AdsrEnvelope.init(sample_rate);
         self.synth_lfo = lfo.Lfo.init(sample_rate);
         self.sub_osc = sub.SubOsc.init();
+        self.kick_env = KickEnv.init(sample_rate);
 
+        self.base_freq = 55.0;
         self.base_cutoff = 120.0;
         self.env_amount = 0.0;
         self.base_morph = 0.0;
@@ -92,6 +167,8 @@ pub const Voice = struct {
     }
 
     pub fn setFrequency(self: *Voice, freq: f32) void {
+        if (!std.math.isFinite(freq)) return;
+        self.base_freq = freq;
         self.osc.setFrequency(freq);
     }
     pub fn setMorph(self: *Voice, pos: f32) void {
@@ -155,6 +232,29 @@ pub const Voice = struct {
         self.env_amount = amount;
     }
 
+    pub fn setKickPunchHz(self: *Voice, hz: f32) void {
+        if (!std.math.isFinite(hz)) return;
+        self.kick_env.punch_hz = std.math.clamp(hz, 0.0, 2000.0);
+    }
+    pub fn setKickPunchMs(self: *Voice, ms: f32) void {
+        if (!std.math.isFinite(ms)) return;
+        self.kick_env.punch_ms = std.math.clamp(ms, 1.0, 80.0);
+        self.kick_env.recalc();
+    }
+    pub fn setKickBodyHz(self: *Voice, hz: f32) void {
+        if (!std.math.isFinite(hz)) return;
+        self.kick_env.body_hz = std.math.clamp(hz, 0.0, 500.0);
+    }
+    pub fn setKickBodyMs(self: *Voice, ms: f32) void {
+        if (!std.math.isFinite(ms)) return;
+        self.kick_env.body_ms = std.math.clamp(ms, 5.0, 400.0);
+        self.kick_env.recalc();
+    }
+    pub fn setKickClick(self: *Voice, amount: f32) void {
+        if (!std.math.isFinite(amount)) return;
+        self.kick_env.click_amount = std.math.clamp(amount, 0.0, 1.0);
+    }
+
     pub fn setChorusRate(self: *Voice, rate: f32) void {
         self.osc.setChorusRate(rate);
     }
@@ -187,6 +287,10 @@ pub const Voice = struct {
             self.synth_lfo.reset();
             self.sub_osc.reset();
             self.snapSmoothing();
+        }
+        if (self.kick_env.isEnabled()) {
+            self.osc.phase = @splat(0.0);
+            self.kick_env.trigger();
         }
         self.env.triggerOn(velocity);
     }
@@ -232,6 +336,15 @@ pub const Voice = struct {
         self.drive_now += (self.drive_target - self.drive_now) * self.smooth_vector;
         self.dst.setDrive(self.drive_now);
 
+        var click_val: f32 = 0.0;
+        if (self.kick_env.isEnabled()) {
+            const k = self.kick_env.stepVector(self.base_freq);
+            self.osc.setFrequency(k.freq);
+            click_val = k.click_sample;
+        } else {
+            self.osc.setFrequency(self.base_freq);
+        }
+
         var osc_out_arr: [VECTOR_SIZE]f32 = undefined;
         self.osc.process_block(&osc_out_arr);
         const raw_vector = @as(FloatVec, osc_out_arr);
@@ -250,7 +363,7 @@ pub const Voice = struct {
             const modulated_cutoff = std.math.clamp(self.cutoff_now + (env_vec[i] * self.env_amount), 20.0, 20000.0);
 
             const sub_sample = self.sub_osc.process(self.osc.phase_step[i]);
-            const mixed_sample = raw_vector[i] + sub_sample;
+            const mixed_sample = raw_vector[i] + sub_sample + click_val;
 
             switch (self.filter_type) {
                 .svf => {

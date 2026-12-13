@@ -61,6 +61,11 @@ pub const PARAMS: &[ParamSpec] = &[
     ParamSpec { id: "env_attack_shape", name: "Env Attack Shape", min: 0.0, max: 3.0, default: 1.0, skew: 1.0, unit: "", kind: ParamKind::Choice(CURVES) },
     float("env_velocity_to_attack", "Vel -> Attack", -1.0, 1.0, 0.0, 1.0, ""),
     ParamSpec { id: "env_loop", name: "Env Loop", min: 0.0, max: 1.0, default: 0.0, skew: 1.0, unit: "", kind: ParamKind::Bool },
+    float("kick_punch_hz", "Kick Punch Hz", 0.0, 1200.0, 0.0, 1.0, " Hz"),
+    float("kick_punch_ms", "Kick Punch Time", 1.0, 50.0, 12.0, 1.0, " ms"),
+    float("kick_body_hz", "Kick Body Hz", 0.0, 300.0, 0.0, 1.0, " Hz"),
+    float("kick_body_ms", "Kick Body Time", 10.0, 250.0, 85.0, 1.0, " ms"),
+    float("kick_click", "Kick Click", 0.0, 1.0, 0.0, 1.0, ""),
     ParamSpec { id: "chorus_enabled", name: "Chorus Enable", min: 0.0, max: 1.0, default: 1.0, skew: 1.0, unit: "", kind: ParamKind::Bool },
     float("chorus_rate", "Chorus Rate", 0.05, 3.0, 0.3, 0.4, " Hz"),
     float("chorus_depth", "Chorus Depth", 5.0, 25.0, 12.0, 1.0, " ms"),
@@ -254,6 +259,97 @@ impl SynthParams {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamSnapshot {
+    values: Vec<f32>,
+}
+
+impl ParamSnapshot {
+    pub fn capture(params: &SynthParams) -> Self {
+        Self {
+            values: (0..PARAMS.len()).map(|i| params.get(i)).collect(),
+        }
+    }
+
+    pub fn apply_to(&self, params: &SynthParams) {
+        for (i, &v) in self.values.iter().enumerate().take(PARAMS.len()) {
+            let sanitized = PARAMS[i].sanitize(v);
+            params.values[i].store(sanitized.to_bits(), Ordering::Relaxed);
+        }
+        params.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbSlot {
+    A,
+    B,
+}
+
+pub struct AbBank {
+    pub a: ParamSnapshot,
+    pub b: ParamSnapshot,
+    pub active: AbSlot,
+}
+
+impl AbBank {
+    pub fn new(params: &SynthParams) -> Self {
+        let snap = ParamSnapshot::capture(params);
+        Self {
+            a: snap.clone(),
+            b: snap,
+            active: AbSlot::A,
+        }
+    }
+
+    pub fn active_slot(&self) -> AbSlot {
+        self.active
+    }
+
+    pub fn store_current(&mut self, params: &SynthParams) {
+        let snap = ParamSnapshot::capture(params);
+        match self.active {
+            AbSlot::A => self.a = snap,
+            AbSlot::B => self.b = snap,
+        }
+    }
+
+    pub fn copy_other_to_current(&mut self, params: &SynthParams) {
+        match self.active {
+            AbSlot::A => {
+                self.a = self.b.clone();
+                self.a.apply_to(params);
+            }
+            AbSlot::B => {
+                self.b = self.a.clone();
+                self.b.apply_to(params);
+            }
+        }
+    }
+
+    pub fn toggle(&mut self, params: &SynthParams) -> AbSlot {
+        self.active = match self.active {
+            AbSlot::A => {
+                self.b.apply_to(params);
+                AbSlot::B
+            }
+            AbSlot::B => {
+                self.a.apply_to(params);
+                AbSlot::A
+            }
+        };
+        self.active
+    }
+
+    pub fn select(&mut self, slot: AbSlot, params: &SynthParams) {
+        self.active = slot;
+        match self.active {
+            AbSlot::A => self.a.apply_to(params),
+            AbSlot::B => self.b.apply_to(params),
+        }
+    }
+}
+
 /// Default MIDI CC mapping, the usual numbers on most keyboards.
 pub const CC_MAP: &[(u8, &str)] = &[
     (1, "morph"),            // mod wheel
@@ -325,6 +421,32 @@ reverb_mix = 0.55
 reverb_feedback = 0.8
 master_saturation = 1.5
 gain = 0
+",
+    ),
+    (
+        "danger-kick",
+        "filter_type = Ladder (Moog)
+cutoff = 2600
+ladder_resonance = 1.4
+ladder_drive = 4.5
+shaper_drive = 5.5
+shaper_asym = 0.2
+master_saturation = 2.8
+morph = 0.5
+env_attack = 0.001
+env_decay = 0.22
+env_sustain = 0.0
+env_release = 0.14
+env_amount = 1400
+kick_punch_hz = 450
+kick_punch_ms = 12
+kick_body_hz = 90
+kick_body_ms = 85
+kick_click = 0.35
+sub_level = 0.0
+chorus_enabled = off
+reverb_mix = 0.0
+gain = -2
 ",
     ),
 ];
@@ -417,5 +539,24 @@ mod tests {
         // skewed: the middle of the knob is far below the middle of the range
         assert!(mid > 500.0 && mid < 2500.0, "{mid}");
         assert!(!s.apply_cc(20, 64)); // unmapped
+    }
+
+    #[test]
+    fn ab_bank_switches_and_stores_snapshots() {
+        let s = SynthParams::new();
+        s.set_text("cutoff", "600").unwrap();
+        let mut ab = AbBank::new(&s);
+        assert_eq!(ab.active_slot(), AbSlot::A);
+
+        assert_eq!(ab.toggle(&s), AbSlot::B);
+        s.set_text("cutoff", "4200").unwrap();
+        ab.store_current(&s);
+        assert_eq!(s.get_by_id("cutoff"), Some(4200.0));
+
+        assert_eq!(ab.toggle(&s), AbSlot::A);
+        assert_eq!(s.get_by_id("cutoff"), Some(600.0));
+
+        ab.select(AbSlot::B, &s);
+        assert_eq!(s.get_by_id("cutoff"), Some(4200.0));
     }
 }
