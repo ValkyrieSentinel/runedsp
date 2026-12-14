@@ -273,7 +273,7 @@ impl App {
         };
         let name = t.spec.name.clone();
         let bytes = midi_out::write_smf(&[MidiPart { name: &name, clip: &clip }], self.handle.status().tempo(), r.len);
-        if let Err(e) = std::fs::write(&file, bytes) {
+        if let Err(e) = crate::recovery::write_atomic(&file, &bytes) {
             self.say(format!("cannot save the notes to {}: {e}", file.display()));
             return;
         }

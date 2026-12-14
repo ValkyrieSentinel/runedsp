@@ -19,7 +19,13 @@ use mini_daw::export::{self, Length, Settings};
 use mini_daw::jack_backend;
 use mini_daw::project::{self, ClipSpec, InstrumentSpec, ProjectSpec, Session, TrackSpec};
 use mini_daw::synth_params::CC_MAP;
+use mini_daw::recovery;
 use mini_daw::transport::Transport;
+
+// Counts allocations made on the audio thread, for the `rt` command and the
+// warning in the status line; otherwise the plain system allocator.
+#[global_allocator]
+static ALLOC: mini_daw::rt::CountingAlloc = mini_daw::rt::CountingAlloc;
 
 const USAGE: &str = "\
 mini-daw: a small DAW around RuneDSP. Tracks, each with an instrument (RuneDSP
@@ -48,6 +54,13 @@ RUNNING:
     --tempo BPM         Tempo (default: the project's or MIDI file's, else 120)
     --play              Start the transport right away
     --connect           Connect outputs to the system playback ports
+    --recover           Open the autosave of --project (or of the last
+                        unsaved song) instead: mini-daw autosaves every 2
+                        minutes and when it quits, and says at start when an
+                        autosave is newer than the project
+    --mlock             Lock mini-daw's memory in RAM so the audio thread
+                        never waits on paging (needs a memlock limit, see
+                        \"Real-time setup\" in the README)
     --gui               Open the window instead of typing commands
                         (needs a build with --features gui)
 
@@ -68,6 +81,8 @@ KEYS (JACK mode, type and press Enter):
     p  play      s  stop      r  rewind      t 128  set tempo
     goto 5  jump to bar 5
     i  status    q  quit
+    rt  how the audio thread is doing: real-time or not, load, xruns,
+        late blocks, allocations
   tracks and mixer (a track is its number or name; without one, the
   selected track):
     tracks             the mixer: every track's level, pan, mute, solo
@@ -118,6 +133,8 @@ MIDI CC (built-in synth): 1 morph, 7 gain, 71 resonance, 72 release,
 #[derive(Debug)]
 struct Options {
     project: Option<PathBuf>,
+    recover: bool,
+    mlock: bool,
     save_project: Option<PathBuf>,
     plugin: Option<PathBuf>,
     preset: Option<String>,
@@ -152,6 +169,8 @@ fn number(v: String, name: &str) -> Result<f64, String> {
 fn parse_args() -> Result<Options, String> {
     let mut o = Options {
         project: None,
+        recover: false,
+        mlock: false,
         save_project: None,
         plugin: None,
         preset: None,
@@ -209,6 +228,8 @@ fn parse_args() -> Result<Options, String> {
                 )
             }
             "--play" => o.play = true,
+            "--recover" => o.recover = true,
+            "--mlock" => o.mlock = true,
             "--connect" => o.connect = true,
             "--render" | "--export" => o.render.push(absolute(value("--render")?)),
             "--seconds" => o.seconds = Some(number(value("--seconds")?, "--seconds")?),
@@ -235,6 +256,9 @@ fn parse_args() -> Result<Options, String> {
     if sources.iter().filter(|&&x| x).count() > 1 {
         return Err("pick one of --project, --midi and --no-sequence".into());
     }
+    if o.recover && (o.midi.is_some() || o.no_sequence) {
+        return Err("--recover opens the autosave of --project, or of the last unsaved song; not with --midi or --no-sequence".into());
+    }
     if o.plugin.is_some() && o.test_tone {
         return Err("pick one of --plugin and --test-tone".into());
     }
@@ -254,7 +278,18 @@ fn project_spec(o: &Options) -> Result<ProjectSpec, String> {
         None
     };
 
-    let mut spec = if let Some(path) = &o.project {
+    let mut spec = if o.recover {
+        let path = recovery::autosave_path(o.project.as_deref());
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("no autosave to recover ({}: {e})", path.display()))?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        let (spec, warnings) = ProjectSpec::parse(&text, base).map_err(|e| format!("{}: {e}", path.display()))?;
+        for w in warnings {
+            println!("{}: {w}", path.display());
+        }
+        println!("recovered the autosave from {} ({})", recovery::age_text(&path), path.display());
+        spec
+    } else if let Some(path) = &o.project {
         let text =
             std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
@@ -377,12 +412,44 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
         Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| ".".into()),
         None => std::env::current_dir().unwrap_or_else(|_| ".".into()),
     };
-    let studio = control::Studio::new(sr, dir);
+    let mut studio = control::Studio::new(sr, dir);
+    studio.autosave.set_project(o.project.clone());
+    if !o.recover {
+        // the song as loaded counts as saved: autosave once it changes
+        studio.autosave.baseline(&session, handle.mixer(), handle.status().tempo());
+        if let Some(auto) = recovery::pending(o.project.as_deref()) {
+            let open = match &o.project {
+                Some(p) => format!("mini-daw --project {} --recover", p.display()),
+                None => "mini-daw --recover".into(),
+            };
+            studio.console.say(format!(
+                "there is an autosave from {} with changes that were not saved: {}\n  to open it: {open}",
+                recovery::age_text(&auto),
+                auto.display()
+            ));
+        }
+    }
+    if o.mlock {
+        match jack_backend::lock_memory() {
+            Ok(what) => studio.console.say(what),
+            Err(e) => studio.console.say(e),
+        }
+    }
     let running = jack_backend::start(client, engine, o.connect)?;
     println!(
         "running as JACK client \"{}\". Connect MIDI to midi_in.",
         running.client().name()
     );
+    // the backend looks at the audio thread's scheduling in its first block
+    for _ in 0..50 {
+        if handle.status().scheduling().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if let Some(warning) = control::health_warning(handle.status()) {
+        studio.console.say(warning);
+    }
 
     let quit = Arc::new(AtomicBool::new(false));
     {
@@ -486,6 +553,7 @@ fn run_terminal(
 
     while !quit.load(Ordering::SeqCst) {
         studio.poll(&mut handle);
+        studio.guard(&session, &handle);
         for t in &session.tracks {
             if let Some(inst) = &t.clap
                 && inst.poll_main_thread()
@@ -497,7 +565,18 @@ fn run_terminal(
         print_console(&con);
         match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(line) => {
-                let outcome = control::command(&line, &mut session, &mut handle, &mut studio);
+                // a bug in a command must not take the song with it: catch
+                // it, keep the work in the autosave and go on
+                let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    control::command(&line, &mut session, &mut handle, &mut studio)
+                })) {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        studio.console.say(format!("that command hit a bug (details in {})", recovery::crash_log().display()));
+                        studio.save_for_safety(&session, &handle);
+                        Outcome::Done
+                    }
+                };
                 print_console(&con);
                 match outcome {
                     Outcome::Quit => break,
@@ -521,6 +600,8 @@ fn run_terminal(
         }
     }
 
+    studio.save_for_safety(&session, &handle);
+    print_console(&con);
     println!("stopping");
     if !handle.shutdown(Duration::from_secs(2)) {
         eprintln!("audio thread did not confirm shutdown in time");
@@ -529,6 +610,7 @@ fn run_terminal(
 }
 
 fn main() {
+    recovery::install_panic_hook();
     let result = (|| -> Result<(), String> {
         let o = parse_args()?;
         if o.list_plugins {
@@ -547,7 +629,7 @@ fn main() {
         let spec = project_spec(&o)?;
         if let Some(file) = &o.save_project {
             let base = file.parent().unwrap_or(Path::new("."));
-            std::fs::write(file, spec.to_text(base))
+            recovery::write_atomic(file, spec.to_text(base).as_bytes())
                 .map_err(|e| format!("cannot save {}: {e}", file.display()))?;
             println!("saved {} ({} tracks)", file.display(), spec.tracks.len());
             return Ok(());

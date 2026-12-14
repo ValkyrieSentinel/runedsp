@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::control::{save_project, start_export};
+use crate::control::{save_project_text, start_export};
 use crate::export::{Length, Settings};
 
 const PROJECT: &[&str] = &["daw"];
@@ -287,8 +287,9 @@ impl App {
     /// that failed (the log says why).
     pub(super) fn save_to(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let tempo = self.handle.status().tempo();
-        match save_project(&mut self.session, self.handle.mixer(), tempo, path) {
-            Ok(()) => {
+        match save_project_text(&mut self.session, self.handle.mixer(), tempo, path) {
+            Ok(text) => {
+                self.studio.autosave.saved(path, text);
                 self.say(format!("saved {}", path.display()));
                 if self.project.as_deref() != Some(path) {
                     self.project = Some(path.to_path_buf());

@@ -366,6 +366,9 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/sequence.rs` | MIDI clips, demo clips, MIDI file import and splitting, sequencer |
 | `src/clap_host.rs` | CLAP library, plugin instance, audio-thread processor |
 | `src/jack_backend.rs` | JACK client and process callback |
+| `src/rt.rs` | audio-thread allocation counter and the trace points eBPF hooks into |
+| `src/recovery.rs` | atomic saves, autosave, the crash log |
+| `tools/rt-trace.sh` | finds what made an audio block late, with bpftrace |
 | `src/offline.rs` | render to memory and WAV |
 | `src/export.rs` | export to WAV, FLAC, MP3 and MIDI, with the tail |
 | `src/midi_out.rs` | clips to a MIDI file |
@@ -410,6 +413,103 @@ writes them; the audio thread checks the counter once per block and pushes
 the values into the engine only when something changed. The Zig engine
 renders in 8-frame vectors, so a note lands at the start of the next vector
 (at most 7 samples, under 0.2 ms, late), whatever the block size.
+
+### Checked, not just promised
+
+`tests/rt_audit.rs` plays a project with every effect, sends and a
+sidechain through the engine, with live MIDI, transport moves, recording,
+clip swaps, a track added while playing, parameter moves and odd block sizes,
+and fails if the audio thread allocates or frees even once. A counting
+allocator is built into the program too, so the `rt` command and the window
+show the same count while it runs: anything but 0 is a bug.
+
+If the engine panics anyway, the callback catches it and plays silence
+instead of taking JACK down; the window and `rt` say so, and the song is
+autosaved at once.
+
+## Real-time setup
+
+mini-daw asks JACK for a real-time thread; whether it gets one is up to the
+system. At start it says so if the audio thread is not real-time, and `rt`
+shows the thread's policy, the load (now and the most), xruns, blocks that
+ran past their time and audio-thread allocations. The window shows the load
+and xruns in the transport bar (hover for the rest).
+
+On Gentoo, as root, once:
+
+```bash
+gpasswd -a "$USER" audio             # then log in again
+cat > /etc/security/limits.d/90-audio.conf <<'LIMITS'
+@audio - rtprio  95
+@audio - memlock unlimited
+LIMITS
+```
+
+Start JACK real-time (`jackd -R ...`, or Realtime in qjackctl's settings).
+`--mlock` keeps mini-daw's memory in RAM so the audio thread never waits on a
+page fault; with `memlock unlimited` it also locks what is mapped later,
+otherwise only what is mapped at start. A low-latency or `PREEMPT` kernel
+(`CONFIG_PREEMPT=y`, or `preempt=full` on a `PREEMPT_DYNAMIC` kernel) and the
+`performance` CPU governor while recording help too. These are settings for
+your machine; mini-daw never changes them itself.
+
+## Finding clicks with eBPF
+
+`tools/rt-trace.sh` watches a running mini-daw with
+[bpftrace](https://github.com/bpftrace/bpftrace). It times every audio block
+against its budget, and for each block that ran late it says why: the thread
+was off the CPU (and which program took it), it slept, it page-faulted, it
+made syscalls or waited on a lock (futex). It also shows how long the audio
+thread waits to be woken, catches every xrun, and prints a summary on Ctrl-C.
+
+It needs bpftrace and a kernel with BPF and uprobes:
+
+```bash
+emerge dev-debug/bpftrace
+# kernel: CONFIG_BPF=y CONFIG_BPF_SYSCALL=y CONFIG_BPF_EVENTS=y
+#         CONFIG_UPROBE_EVENTS=y CONFIG_FTRACE_SYSCALLS=y
+#         CONFIG_DEBUG_INFO_BTF=y (bpftrace reads kernel types from it)
+```
+
+```bash
+mini-daw --project song.daw --play        # in one terminal
+sudo mini-daw/tools/rt-trace.sh           # in another; Ctrl-C to stop
+sudo mini-daw/tools/rt-trace.sh -l 60     # call a block late at 60% of its time
+sudo mini-daw/tools/rt-trace.sh -p PID    # with more than one mini-daw
+```
+
+Reading a late block:
+
+| it says | what to do |
+| --- | --- |
+| preempted by another program | JACK's priority is below that program or an IRQ thread: raise `rtprio`, or lower the other one |
+| page faults | run with `--mlock` |
+| futex / sleeps | something on the audio thread waited for a lock: that is a bug, report it |
+| syscalls | the same: the audio thread must not do I/O |
+| nothing got in its way | the block's own work was too heavy: a bigger buffer, fewer effects, or a lighter patch |
+| slow wakeups | the thread was ready but not run: IRQ threads or another real-time program first |
+
+The release build keeps its symbols (`strip = "debuginfo"`) so the trace can
+find the three trace points (`mini_daw_block_begin`, `mini_daw_block_end`,
+`mini_daw_xrun`), and unwinds on panic (`panic = "unwind"`) so a bug can be
+caught instead of killing the program. The plugin still aborts on a panic at
+the CLAP boundary, as before.
+
+## Saving and crashes
+
+Saves (projects, presets, recorded takes, notes from the piano roll) write a
+new file and rename it over the old one, so a crash mid-save leaves the old
+file whole. Every 2 minutes unsaved changes, including synth sounds and
+unsaved recorded takes, go to `song.daw.autosave` next to the project (for a
+new song, to `~/.local/state/mini-daw/untitled.daw.autosave`); they are also
+kept when you quit or the program hits a bug. Saving the song removes the
+autosave. When one is left over, mini-daw says so at start:
+
+```bash
+mini-daw --project song.daw --recover     # open the autosave instead
+```
+
+Panics are written, with a backtrace, to `~/.local/state/mini-daw/crash.log`.
 
 ## Tests
 

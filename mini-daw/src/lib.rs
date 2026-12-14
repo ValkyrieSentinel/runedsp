@@ -17,6 +17,8 @@
 //! - `gui` (feature `gui`): the window
 //! - `export`: the song (or one track) to WAV, FLAC, MP3 or MIDI
 //! - `midi_out`: clips to a MIDI file
+//! - `rt`: checks of the real-time rule (allocation counter, trace points)
+//! - `recovery`: safe saving, autosave and recovery, the crash log
 //!
 //! Real-time rule for everything called from `Engine::process`: no
 //! allocation, no locks, no I/O. Buffers are sized up front.
@@ -38,6 +40,8 @@ pub mod midi_out;
 pub mod mixer;
 pub mod offline;
 pub mod project;
+pub mod recovery;
+pub mod rt;
 pub mod sequence;
 pub mod synth_params;
 pub mod transport;

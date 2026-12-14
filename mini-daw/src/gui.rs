@@ -239,6 +239,10 @@ struct App {
     studio: Studio,
     quit: Arc<AtomicBool>,
     stop_audio: Option<Box<dyn FnOnce()>>,
+    /// The audio thread's load as the transport bar shows it.
+    health: HealthView,
+    /// A bug was caught in a frame: when, so the window says it once.
+    last_bug: Option<Instant>,
     /// Track meters, then the reverb return, then the master.
     meters: Vec<Meter>,
     last_frame: Instant,
@@ -306,6 +310,8 @@ impl App {
             stop_audio: Some(p.stop_audio),
             meters,
             last_frame: Instant::now(),
+            health: HealthView::default(),
+            last_bug: None,
             log: VecDeque::new(),
             show_log: false,
             line: String::new(),
@@ -705,6 +711,8 @@ impl App {
                 let master = self.handle.mixer().master();
                 fader(ui, master, 90.0, "Master volume, double-click for 0 dB");
                 ui.label(egui::RichText::new("master").color(theme::DIM));
+                ui.add_space(8.0);
+                self.health(ui);
             });
         });
     }
@@ -952,13 +960,84 @@ impl App {
     }
 }
 
+/// What the transport bar shows about the audio thread, read twice a second.
+#[derive(Default)]
+struct HealthView {
+    load: f32,
+    read: Option<Instant>,
+}
+
+impl App {
+    /// The audio thread's health at the right of the transport bar: its
+    /// load, and in colour when something is wrong (not real-time, xruns,
+    /// allocations, a failure). Hover for the whole story.
+    fn health(&mut self, ui: &mut egui::Ui) {
+        let st = self.handle.status().clone();
+        if self.health.read.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            self.health.load = st.take_peak_load();
+            self.health.read = Some(Instant::now());
+        }
+        let xruns = st.xruns();
+        let allocs = crate::rt::audio_allocations();
+        let realtime = st.scheduling().map(|s| s.is_realtime());
+        let (text, color) = if st.audio_failed() {
+            ("audio stopped".to_string(), theme::REC)
+        } else {
+            let mut t = format!("dsp {:.0}%", self.health.load * 100.0);
+            if xruns > 0 {
+                t += &format!("  xrun {xruns}");
+            }
+            if realtime == Some(false) {
+                t += "  not rt";
+            }
+            let bad = xruns > 0 || allocs > 0 || realtime == Some(false) || self.health.load > 0.8;
+            (t, if bad { theme::ACCENT } else { theme::DIM })
+        };
+        let sched = match st.scheduling() {
+            Some(s) if s.is_realtime() => format!("real-time ({} {})", s.policy_name(), s.priority),
+            Some(s) => format!("NOT real-time ({}): start JACK with -R, see the README", s.policy_name()),
+            None => "scheduling not known yet".into(),
+        };
+        let tip = format!(
+            "Audio thread: {sched}\nLoad: {:.0}% now, {:.0}% at most\nXruns: {xruns}\nLate blocks: {}\nAllocations on the audio thread: {allocs}",
+            self.health.load * 100.0,
+            st.max_load() * 100.0,
+            st.late_blocks(),
+        );
+        ui.label(egui::RichText::new(text).monospace().color(color)).on_hover_text(tip);
+    }
+}
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // a bug in one frame must not take the song with it: catch it, keep
+        // the work in the autosave and carry on with the next frame
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui, frame)));
+        if caught.is_err() {
+            let first = self.last_bug.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+            self.last_bug = Some(Instant::now());
+            if first {
+                self.say(format!("the window hit a bug (details in {})", crate::recovery::crash_log().display()));
+                self.studio.save_for_safety(&self.session, &self.handle);
+                self.drain_console();
+                self.show_log = true;
+            }
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.exit(gl);
+    }
+}
+
+impl App {
+    fn frame(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.studio.poll(&mut self.handle);
+        self.studio.guard(&self.session, &self.handle);
         for t in &self.session.tracks {
             if let Some(inst) = &t.clap
                 && inst.poll_main_thread()
@@ -1028,7 +1107,12 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 500 }));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // unsaved changes go to the autosave, offered at the next start
+        self.studio.save_for_safety(&self.session, &self.handle);
+        for line in self.studio.console.drain() {
+            println!("{line}");
+        }
         if !self.handle.shutdown(Duration::from_secs(2)) {
             eprintln!("audio thread did not confirm shutdown in time");
         }

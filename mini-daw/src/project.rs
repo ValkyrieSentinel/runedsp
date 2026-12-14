@@ -881,7 +881,7 @@ pub fn save_preset(params: &SynthParams, dir: &Path, name: &str) -> Result<PathB
     if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
     }
-    std::fs::write(&file, params.to_preset(&stem)).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+    crate::recovery::write_atomic(&file, params.to_preset(&stem).as_bytes()).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
     Ok(file)
 }
 
@@ -1091,7 +1091,7 @@ impl Session {
                     tempo,
                     clip.length_beats(),
                 );
-                std::fs::write(&file, bytes).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+                crate::recovery::write_atomic(&file, &bytes).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
                 item.clip = ClipSpec::Midi { path: file.clone(), part: None };
                 written.push(file);
             }

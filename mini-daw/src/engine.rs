@@ -14,11 +14,13 @@
 //! goes back out, so it is freed off the audio thread).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::event::{EventBuffer, MidiEvent};
 use crate::graph::{BlockInfo, Graph, NewTrack};
 use crate::mixer::Mixer;
+use crate::rt;
 use crate::sequence::{SeqEvent, Sequence};
 use crate::transport::Transport;
 
@@ -66,6 +68,42 @@ pub struct EngineStatus {
     steady_time: AtomicU64,
     dropped_events: AtomicU64,
     stopped: AtomicBool,
+    // health of the audio thread, see `Health`
+    xruns: AtomicU64,
+    late_blocks: AtomicU64,
+    /// How much of a block's time the engine used, in 1/1000: the most since
+    /// `take_peak_load`, and the most ever.
+    peak_load: AtomicU32,
+    max_load: AtomicU32,
+    sched_known: AtomicBool,
+    sched_policy: AtomicI32,
+    sched_priority: AtomicI32,
+    audio_failed: AtomicBool,
+}
+
+/// How the audio thread is scheduled, as the backend saw it from inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scheduling {
+    /// `SCHED_FIFO` (1) or `SCHED_RR` (2) mean real-time.
+    pub policy: i32,
+    pub priority: i32,
+}
+
+impl Scheduling {
+    pub fn is_realtime(&self) -> bool {
+        self.policy == 1 || self.policy == 2
+    }
+    pub fn policy_name(&self) -> &'static str {
+        match self.policy {
+            0 => "SCHED_OTHER",
+            1 => "SCHED_FIFO",
+            2 => "SCHED_RR",
+            3 => "SCHED_BATCH",
+            5 => "SCHED_IDLE",
+            6 => "SCHED_DEADLINE",
+            _ => "unknown",
+        }
+    }
 }
 
 impl EngineStatus {
@@ -87,6 +125,64 @@ impl EngineStatus {
     /// True once the engine has handled `Command::Shutdown`.
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Xruns JACK reported: blocks that were not ready in time, heard as a
+    /// click or a dropout.
+    pub fn xruns(&self) -> u64 {
+        self.xruns.load(Ordering::Relaxed)
+    }
+    /// Called by the backend when it reports an xrun.
+    pub fn note_xrun(&self) {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+        rt::mini_daw_xrun();
+    }
+    /// Blocks the engine took longer to compute than they last.
+    pub fn late_blocks(&self) -> u64 {
+        self.late_blocks.load(Ordering::Relaxed)
+    }
+    /// The highest share of a block's time the engine used since the last
+    /// call (1.0 = all of it), and starts over.
+    pub fn take_peak_load(&self) -> f32 {
+        self.peak_load.swap(0, Ordering::Relaxed) as f32 / 1000.0
+    }
+    /// The highest share of a block's time the engine ever used.
+    pub fn max_load(&self) -> f32 {
+        self.max_load.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+    /// Called by the backend from inside the audio thread.
+    pub fn set_scheduling(&self, s: Scheduling) {
+        self.sched_policy.store(s.policy, Ordering::Relaxed);
+        self.sched_priority.store(s.priority, Ordering::Relaxed);
+        self.sched_known.store(true, Ordering::Release);
+    }
+    /// How the audio thread runs, once the backend has looked.
+    pub fn scheduling(&self) -> Option<Scheduling> {
+        self.sched_known.load(Ordering::Acquire).then(|| Scheduling {
+            policy: self.sched_policy.load(Ordering::Relaxed),
+            priority: self.sched_priority.load(Ordering::Relaxed),
+        })
+    }
+    /// True if the audio thread hit a bug (a panic) and outputs silence
+    /// from then on. The song should be saved and mini-daw started again.
+    pub fn audio_failed(&self) -> bool {
+        self.audio_failed.load(Ordering::Acquire)
+    }
+    pub fn set_audio_failed(&self) {
+        self.audio_failed.store(true, Ordering::Release);
+    }
+
+    fn note_load(&self, used: f64, budget: f64) {
+        if budget <= 0.0 {
+            return;
+        }
+        let ratio = used / budget;
+        let permille = (ratio * 1000.0).clamp(0.0, u32::MAX as f64) as u32;
+        self.peak_load.fetch_max(permille, Ordering::Relaxed);
+        self.max_load.fetch_max(permille, Ordering::Relaxed);
+        if ratio > 1.0 {
+            self.late_blocks.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -264,6 +360,22 @@ impl Engine {
     /// with offsets relative to this block, sorted by offset. Blocks longer
     /// than the graph's `max_frames` are split.
     pub fn process(&mut self, live: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
+        let _audio = rt::AudioScope::enter();
+        let frames = out_l.len().min(out_r.len());
+        let sr = self.transport.sample_rate();
+        rt::mini_daw_block_begin(frames as u32, sr as u32);
+        let start = Instant::now();
+        self.process_block(live, out_l, out_r);
+        self.status.note_load(start.elapsed().as_secs_f64(), frames as f64 / sr);
+        rt::mini_daw_block_end(frames as u32);
+    }
+
+    /// The engine's status, shared with the control side.
+    pub fn status(&self) -> &Arc<EngineStatus> {
+        &self.status
+    }
+
+    fn process_block(&mut self, live: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
         if self.notes.is_empty() {
             self.process_live(live, out_l, out_r);
             return;
@@ -437,6 +549,48 @@ impl Engine {
         s.steady_time.store(self.steady_time, Ordering::Relaxed);
         s.dropped_events
             .store(self.graph.dropped_events(), Ordering::Relaxed);
+    }
+}
+
+/// Runs the engine so that a panic inside it (a bug in the engine or in a
+/// plugin) ends in silence instead of taking the whole program, and the
+/// unsaved song, down with it. After a panic the engine's state can no
+/// longer be trusted, so it is not called again: the output stays silent and
+/// `EngineStatus::audio_failed` tells the control side, which autosaves and
+/// asks the user to restart. Only works where panics unwind (mini-daw is
+/// built with `panic = "unwind"`).
+pub struct GuardedEngine {
+    engine: Engine,
+    status: Arc<EngineStatus>,
+    failed: bool,
+}
+
+impl GuardedEngine {
+    pub fn new(engine: Engine) -> Self {
+        let status = engine.status().clone();
+        GuardedEngine { engine, status, failed: false }
+    }
+
+    pub fn status(&self) -> &Arc<EngineStatus> {
+        &self.status
+    }
+
+    /// Like `Engine::process`; silence once the engine has failed.
+    pub fn process(&mut self, live: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
+        if !self.failed {
+            let engine = &mut self.engine;
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.process(live, &mut *out_l, &mut *out_r)
+            }))
+            .is_ok();
+            if ok {
+                return;
+            }
+            self.failed = true;
+            self.status.set_audio_failed();
+        }
+        out_l.fill(0.0);
+        out_r.fill(0.0);
     }
 }
 
@@ -620,5 +774,37 @@ mod tests {
             e.process(&[], &mut l, &mut r);
             self.status.is_stopped()
         }
+    }
+
+    struct Bomb(u32);
+    impl Node for Bomb {
+        fn name(&self) -> &str {
+            "bomb"
+        }
+        fn process(&mut self, _: &BlockInfo, _: &[MidiEvent], l: &mut [f32], r: &mut [f32]) {
+            self.0 += 1;
+            if self.0 == 3 {
+                panic!("a bug in a node (this panic is part of the test)");
+            }
+            l.fill(0.5);
+            r.fill(0.5);
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_engine_ends_in_silence() {
+        let (e, _h) = engine_with(Box::new(Bomb(0)), Sequence::empty());
+        let mut g = GuardedEngine::new(e);
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        g.process(&[], &mut l, &mut r);
+        assert!(l.iter().any(|x| *x != 0.0));
+        assert!(!g.status().audio_failed());
+        for _ in 0..4 {
+            l.fill(9.0);
+            r.fill(9.0);
+            g.process(&[], &mut l, &mut r);
+        }
+        assert!(g.status().audio_failed());
+        assert!(l.iter().chain(&r).all(|x| *x == 0.0), "not silent after the failure");
     }
 }
