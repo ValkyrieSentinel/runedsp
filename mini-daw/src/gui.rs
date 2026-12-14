@@ -16,6 +16,7 @@
 //! It is cheap when nothing moves: it redraws on input, about 30 times a
 //! second while sound plays or a take records, and otherwise twice
 //! a second to pick up news (an export finishing, Ctrl-C, a keyboard note).
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -41,16 +42,23 @@ mod roll;
 mod synth_page;
 use mixer_page::FxTarget;
 
+/// What the window needs. `stop_audio` stops the audio backend; it runs after
+/// the engine has shut down and before the session (and its plugins) is
+/// dropped.
 pub struct Parts {
     pub title: String,
+    /// The project file, if one was opened: Ctrl+S saves to it.
     pub project: Option<PathBuf>,
     pub session: Session,
     pub handle: EngineHandle,
     pub studio: Studio,
+    /// Set from outside (Ctrl-C in the terminal) to close the window.
     pub quit: Arc<AtomicBool>,
     pub stop_audio: Box<dyn FnOnce()>,
 }
 
+/// Opens the window and returns when it is closed: with a project file when
+/// one was picked to open, which the caller starts mini-daw again with.
 pub fn run(parts: Parts) -> Result<Option<PathBuf>, String> {
     let reopen = Arc::new(Mutex::new(None));
     let for_app = reopen.clone();
@@ -67,6 +75,7 @@ pub fn run(parts: Parts) -> Result<Option<PathBuf>, String> {
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
+            // + and - zoom the song, not the whole window
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             Ok(Box::new(App::new(parts, for_app)))
         }),
@@ -75,6 +84,7 @@ pub fn run(parts: Parts) -> Result<Option<PathBuf>, String> {
     Ok(reopen.lock().unwrap().take())
 }
 
+/// The palette. Dark, flat, one warm accent.
 mod theme {
     use super::*;
 
@@ -83,7 +93,9 @@ mod theme {
     pub const ROW: Color32 = Color32::from_rgb(0x1f, 0x21, 0x25);
     pub const ROW_ALT: Color32 = Color32::from_rgb(0x1b, 0x1d, 0x21);
     pub const ROW_SEL: Color32 = Color32::from_rgb(0x29, 0x2b, 0x31);
+    /// The selected track's lane, a shade lighter than the background.
     pub const LANE_SEL: Color32 = Color32::from_rgb(0x1b, 0x1c, 0x20);
+    /// Beat lines in the lanes; bar lines use LINE.
     pub const GRID: Color32 = Color32::from_rgb(0x20, 0x22, 0x27);
     pub const LINE: Color32 = Color32::from_rgb(0x2b, 0x2e, 0x35);
     pub const TEXT: Color32 = Color32::from_rgb(0xc9, 0xcb, 0xd1);
@@ -94,6 +106,7 @@ mod theme {
     pub const MUTE: Color32 = Color32::from_rgb(0xd7, 0x6b, 0x5e);
     pub const SOLO: Color32 = Color32::from_rgb(0xd9, 0xc1, 0x4a);
 
+    /// One colour per track, repeating.
     pub const TRACKS: [Color32; 6] = [
         Color32::from_rgb(0xe3, 0x9b, 0x4b),
         Color32::from_rgb(0x4f, 0xb3, 0xa6),
@@ -153,6 +166,7 @@ mod theme {
     }
 }
 
+/// A level meter's displayed state: falls back slowly, holds its peak.
 #[derive(Clone, Copy)]
 struct Meter {
     db: [f32; 2],
@@ -168,6 +182,7 @@ impl Default for Meter {
 
 const FLOOR_DB: f32 = -60.0;
 const TOP_DB: f32 = 6.0;
+/// How fast a meter falls, in dB per second.
 const FALL_DB: f32 = 26.0;
 
 impl Meter {
@@ -189,6 +204,7 @@ impl Meter {
     }
 }
 
+/// Where on a meter a level sits, from 0 (floor) to 1 (top).
 fn meter_pos(db: f32) -> f32 {
     ((db - FLOOR_DB) / (TOP_DB - FLOOR_DB)).clamp(0.0, 1.0)
 }
@@ -223,6 +239,7 @@ struct App {
     studio: Studio,
     quit: Arc<AtomicBool>,
     stop_audio: Option<Box<dyn FnOnce()>>,
+    /// Track meters, then the reverb return, then the master.
     meters: Vec<Meter>,
     last_frame: Instant,
     log: VecDeque<String>,
@@ -231,20 +248,32 @@ struct App {
     focus_line: bool,
     grid: usize,
     tempo: f64,
+    /// The tempo box is being dragged or typed in: do not overwrite it.
     tempo_editing: bool,
+    /// What each track's clip looks like in its lane.
+    /// The clips along each track as the lanes draw them, and the version
+    /// of the session they were drawn from.
     sc: SidechainUiState,
     items: Vec<Vec<items::ItemView>>,
     items_version: Option<u64>,
+    /// The clip picked on the arrange page (track, index), and one being dragged.
     item_sel: Option<(usize, usize)>,
     item_drag: Option<items::ItemDrag>,
+    /// The clip open in the piano roll.
     roll: Option<roll::Roll>,
     view: View,
     page: Page,
+    /// The effect whose settings the mixer page shows.
     fx_open: Option<FxTarget>,
+    /// The preset each track last loaded, as shown on the synth page.
     presets: Vec<Option<String>>,
+    /// The file the synth page opens and saves presets with.
     preset_file: String,
+    /// The keyboard under the synth page.
     piano: keyboard::Piano,
+    /// The open dialog, if any.
     dialog: Option<dialogs::Dialog>,
+    /// The project to start again with once the window closes.
     reopen: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -257,6 +286,7 @@ enum Page {
 }
 
 const LOG_LINES: usize = 300;
+/// The keyboard strip under the synth page.
 const KEYBOARD_H: f32 = 96.0;
 
 impl App {
@@ -335,6 +365,7 @@ impl App {
         }
     }
 
+    /// Runs a line as typed in the terminal.
     fn run(&mut self, ctx: &egui::Context, line: &str) {
         let outcome = control::command(line, &mut self.session, &mut self.handle, &mut self.studio);
         match outcome {
@@ -397,7 +428,10 @@ impl App {
         }
     }
 
+    /// Keys that work while the command line is not being typed in.
     fn keys(&mut self, ctx: &egui::Context) {
+        // Only a text box keeps the keys to itself. A fader or knob that took
+        // focus when clicked gives it back, so Space and the rest still work.
         let typing = ctx.text_edit_focused() || self.tempo_editing;
         if !typing && let Some(id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(id));
@@ -424,6 +458,7 @@ impl App {
         if typing || self.dialog.is_some() {
             return;
         }
+        // on the synth page with `keys` on, the letters play notes instead
         self.computer_keys(ctx);
         match self.page {
             Page::Roll => self.roll_keys(ctx),
@@ -483,6 +518,7 @@ impl App {
         if pressed(Key::F, none) {
             self.view.follow = !self.view.follow;
         }
+        // zoom around the playhead if it is in view, else around the left edge
         let zoom_in = pressed(Key::Plus, none) || pressed(Key::Equals, none) || pressed(Key::Plus, Modifiers::SHIFT);
         let zoom_out = pressed(Key::Minus, none);
         if zoom_in || zoom_out {
@@ -667,6 +703,8 @@ impl App {
         });
     }
 
+    /// Track heads on the left, their clips along the song on the right,
+    /// a bar ruler on top.
     fn arrange(&mut self, ui: &mut egui::Ui) {
         let mixer = self.handle.mixer().clone();
         let status = self.handle.status().clone();
@@ -676,6 +714,7 @@ impl App {
         let full = ui.available_rect_before_wrap();
         let width = full.width();
 
+        // the ruler: click or drag to move the song position
         let (ruler_row, _) = ui.allocate_exact_size(vec2(width, RULER_H), Sense::hover());
         let ruler = Rect::from_min_max(pos2(ruler_row.left() + HEAD_W, ruler_row.top()), ruler_row.max);
         let lanes_w = ruler.width().max(1.0);
@@ -708,6 +747,7 @@ impl App {
         }
         paint_ruler(ui.painter(), ruler, &self.view);
 
+        // the wheel over the lanes: Ctrl zooms, sideways (or Shift) scrolls
         let lanes_col = Rect::from_min_max(pos2(ruler.left(), ruler.top()), full.max);
         if ui.rect_contains_pointer(lanes_col) {
             let (zoom, dx, pointer) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.x, i.pointer.hover_pos()));
@@ -772,6 +812,7 @@ impl App {
                 track_head(ui, head, i, t, s, &meters[i], sel, rec.is_some());
             }
 
+            // the shared reverb's return, under the tracks
             let n = session.tracks.len();
             let (row, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
             let head = Rect::from_min_max(row.min, pos2(row.left() + HEAD_W, row.bottom()));
@@ -803,6 +844,7 @@ impl App {
         self.item_drag_update(ui, &lanes, ruler.left());
         self.item_actions(actions);
 
+        // the playhead, over the ruler and every lane
         let x = self.view.x(ruler.left(), pos);
         if x >= ruler.left() && x <= ruler.right() {
             let p = ui.painter_at(lanes_col);
@@ -973,6 +1015,7 @@ impl eframe::App for App {
 
         self.dialogs(&ctx);
 
+        // redraw often only while something moves
         let busy = self.handle.status().is_playing()
             || self.studio.recording().is_some()
             || self.meters.iter().any(Meter::active);
@@ -989,15 +1032,21 @@ impl eframe::App for App {
     }
 }
 
+// --- the arrange view ---------------------------------------------------------
+
 const HEAD_W: f32 = 330.0;
 const RULER_H: f32 = 22.0;
 const ROW_H: f32 = 48.0;
 const PPB_MIN: f32 = 1.5;
 const PPB_MAX: f32 = 320.0;
 
+/// Which part of the song the lanes show.
 struct View {
+    /// The beat at the lanes' left edge.
     start: f64,
+    /// Pixels per beat.
     ppb: f32,
+    /// Scroll along with the playhead while playing.
     follow: bool,
 }
 
@@ -1010,6 +1059,7 @@ impl View {
         self.start + ((x - left) / self.ppb) as f64
     }
 
+    /// Zooms by `factor`, keeping the beat under `anchor` (an x) in place.
     fn zoom(&mut self, factor: f32, left: f32, anchor: f32) {
         let at = self.beat(left, anchor);
         self.ppb = (self.ppb * factor).clamp(PPB_MIN, PPB_MAX);
@@ -1022,6 +1072,7 @@ fn zoom_text(ppb: f32) -> String {
     if bars >= 1.5 { format!("{bars:.0} bars / 400 px") } else { format!("{:.1} beats / 100 px", 100.0 / ppb) }
 }
 
+/// A note in a clip, in beats from the clip's start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Note {
     start: f64,
@@ -1030,6 +1081,8 @@ struct Note {
     velocity: u8,
 }
 
+/// A clip's notes: each note on ends at the next note off of the same key on
+/// the same channel; one still on ends with the clip.
 fn notes_of(seq: &Sequence) -> Vec<Note> {
     let mut open: Vec<(u8, u8, f64, u8)> = Vec::new();
     let mut notes = Vec::new();
@@ -1051,6 +1104,7 @@ fn notes_of(seq: &Sequence) -> Vec<Note> {
 }
 
 fn bar_step(ppb: f32) -> f64 {
+    // label every bar if a bar is wide enough, else every 2, 4, 8, ... bars
     let mut step = 1.0;
     while (step * 4.0) as f32 * ppb < 34.0 {
         step *= 2.0;
@@ -1078,6 +1132,7 @@ fn paint_ruler(p: &egui::Painter, ruler: Rect, view: &View) {
     }
 }
 
+/// One lane's grid, or with `rec` (from, to) the take being recorded over it.
 fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, rec: Option<(f64, f64)>) {
     let left = lane.left();
     if let Some((from, to)) = rec {
@@ -1091,6 +1146,7 @@ fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, rec: Option<(f64, f64)
     }
     let first = view.beat(left, lane.left()).max(0.0);
     let last = view.beat(left, lane.right());
+    // bars, and beats when there is room
     let step = bar_step(view.ppb) * 4.0;
     let mut b = (first / step).floor() * step;
     while b <= last {
@@ -1106,6 +1162,8 @@ fn paint_lane(p: &egui::Painter, lane: Rect, view: &View, rec: Option<(f64, f64)
     }
 }
 
+/// A track's head: number, name, instrument, mute, solo on top; volume, pan
+/// and the level below.
 #[allow(clippy::too_many_arguments)]
 fn track_head(
     ui: &mut egui::Ui,
@@ -1143,6 +1201,8 @@ fn track_head(
     pan_knob(&mut u, s);
     u.with_layout(Layout::right_to_left(Align::Center), |u| meter(u, m, vec2(54.0, 8.0)));
 }
+
+// --- small custom widgets -----------------------------------------------------
 
 #[derive(Clone, Copy)]
 enum Icon {
@@ -1187,6 +1247,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, on: bool, colour: Color32) -> egui
     resp
 }
 
+/// A small square switch with a letter, lit in `colour` when on.
 fn toggle(ui: &mut egui::Ui, letter: &str, on: bool, colour: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 16.0), Sense::click());
     let p = ui.painter();
@@ -1202,6 +1263,7 @@ fn toggle(ui: &mut egui::Ui, letter: &str, on: bool, colour: Color32) -> egui::R
     resp
 }
 
+/// A small switch with a word on it, lit in the accent when on.
 fn toggle_text(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(10.5), theme::TEXT);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 10.0, 16.0), Sense::click());
@@ -1218,6 +1280,8 @@ fn toggle_text(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     resp
 }
 
+/// A volume fader for a strip, with its value beside it. The slider runs in
+/// dB from -60; dragging to the far left mutes the strip's level entirely.
 fn fader(ui: &mut egui::Ui, strip: &Strip, width: f32, tip: &str) {
     let mut db = strip.volume_db().max(FLOOR_DB);
     ui.spacing_mut().slider_width = width;
@@ -1244,6 +1308,7 @@ fn pan_knob(ui: &mut egui::Ui, strip: &Strip) {
     ui.label(egui::RichText::new(pan_text(strip.pan())).monospace().small().color(theme::DIM));
 }
 
+/// A two-bar level meter, -60 to +6 dB, with a 0 dB mark and the held peak.
 fn meter(ui: &mut egui::Ui, m: &Meter, size: Vec2) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
@@ -1271,5 +1336,51 @@ fn meter(ui: &mut egui::Ui, m: &Meter, size: Vec2) {
     if resp.hovered() {
         let text = if m.hold > FLOOR_DB { format!("peak {:.1} dB", m.hold) } else { "silent".into() };
         resp.on_hover_text(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(beat: f64, data: [u8; 3]) -> crate::sequence::SeqEvent {
+        crate::sequence::SeqEvent { beat, data }
+    }
+
+    #[test]
+    fn clip_notes_pair_ons_with_offs() {
+        let seq = Sequence::new(
+            vec![
+                note(0.0, [0x90, 60, 100]),
+                note(0.5, [0x91, 60, 90]), // same key, other channel
+                note(1.0, [0x80, 60, 0]),
+                note(1.0, [0x90, 64, 80]),
+                note(1.5, [0x90, 64, 0]), // note on at velocity 0 ends it
+                note(2.0, [0x90, 67, 70]), // never ended: lasts to the clip end
+            ],
+            4.0,
+        );
+        let n = notes_of(&seq);
+        let spans: Vec<_> = n.iter().map(|n| (n.start, n.end, n.key)).collect();
+        assert_eq!(spans, vec![(0.0, 1.0, 60), (0.5, 4.0, 60), (1.0, 1.5, 64), (2.0, 4.0, 67)]);
+    }
+
+    #[test]
+    fn zoom_keeps_the_beat_under_the_pointer() {
+        let mut v = View { start: 8.0, ppb: 20.0, follow: false };
+        let at = v.beat(100.0, 300.0);
+        v.zoom(2.0, 100.0, 300.0);
+        assert_eq!(v.ppb, 40.0);
+        assert!((v.beat(100.0, 300.0) - at).abs() < 1e-9);
+        v.zoom(1e6, 100.0, 300.0);
+        assert_eq!(v.ppb, PPB_MAX);
+    }
+
+    #[test]
+    fn meter_scale() {
+        assert_eq!(meter_pos(FLOOR_DB), 0.0);
+        assert_eq!(meter_pos(TOP_DB), 1.0);
+        assert_eq!(meter_pos(-100.0), 0.0);
+        assert!((meter_pos(0.0) - 60.0 / 66.0).abs() < 1e-6);
     }
 }

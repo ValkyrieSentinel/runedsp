@@ -11,6 +11,7 @@
 //!
 //! Tracks are added before the engine starts. On the audio thread the graph
 //! never allocates.
+
 use std::sync::Arc;
 
 use crate::event::{EventBuffer, MidiEvent};
@@ -817,11 +818,7 @@ mod tests {
     fn graph(consts: &[f32]) -> (Graph, Arc<Mixer>) {
         let mut g = Graph::new(64);
         for (i, c) in consts.iter().enumerate() {
-            g.add_track(TrackSetup::new(
-                format!("t{i}"),
-                Box::new(Const(*c)),
-                Sequence::empty(),
-            ));
+            g.add_track(TrackSetup::new(format!("t{i}"), Box::new(Const(*c)), Sequence::empty()));
         }
         let m = g.freeze();
         (g, m)
@@ -832,5 +829,184 @@ mod tests {
         g.begin_block();
         g.process(&info(frames), &mut l, &mut r);
         (l, r)
+    }
+
+    /// One click on both sides in the fourth block (after the mixer's ramps
+    /// have reached the settings), then silence.
+    struct Click(u32);
+    impl Node for Click {
+        fn name(&self) -> &str {
+            "click"
+        }
+        fn process(&mut self, _: &BlockInfo, _: &[MidiEvent], l: &mut [f32], r: &mut [f32]) {
+            self.0 += 1;
+            if self.0 == 4 {
+                l[0] = 0.5;
+                r[0] = 0.5;
+            }
+        }
+    }
+
+    /// Energy of the master after the click, over `blocks` blocks of 64.
+    fn tail_energy(setup: impl Fn(&Mixer), blocks: usize) -> f32 {
+        let mut g = Graph::new(64);
+        g.add_track(TrackSetup::new("click", Box::new(Click(0)), Sequence::empty()));
+        g.add_track(TrackSetup::new("other", Box::new(Const(0.0)), Sequence::empty()));
+        let m = g.freeze();
+        setup(&m);
+        let mut energy = 0.0;
+        for b in 0..blocks {
+            let (l, r) = run(&mut g, 64);
+            if b > 3 {
+                energy += l.iter().chain(&r).map(|x| x * x).sum::<f32>();
+            }
+        }
+        energy
+    }
+
+    #[test]
+    fn sends_feed_the_reverb_after_the_fader() {
+        let blocks = 48_000 / 64;
+        assert_eq!(tail_energy(|_| {}, blocks), 0.0, "no send, no reverb");
+        let wet = tail_energy(|m| { m.track(0).unwrap().set_send_db(0.0); }, blocks);
+        assert!(wet > 1e-6, "{wet}");
+        let quieter = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(0).unwrap().set_volume_db(-20.0);
+        }, blocks);
+        assert!((quieter / wet - 0.01).abs() < 0.002, "follows the fader: {}", quieter / wet);
+        let muted = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(0).unwrap().set_mute(true);
+        }, blocks);
+        assert_eq!(muted, 0.0);
+        let soloed_away = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(1).unwrap().set_solo(true);
+        }, blocks);
+        assert_eq!(soloed_away, 0.0);
+        let returned_off = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.reverb_return().set_mute(true);
+        }, blocks);
+        assert_eq!(returned_off, 0.0);
+    }
+
+    #[test]
+    fn track_and_master_inserts_run() {
+        use crate::fx::FxKind;
+        let (mut g, m) = graph(&[0.5]);
+        let slot = &m.master().fx().slots()[0];
+        slot.set_kind(Some(FxKind::Eq));
+        slot.set_text("lowcut", "1000").unwrap();
+        // a constant is pure DC: the master's low cut removes it
+        let mut last = 1.0;
+        for _ in 0..200 {
+            last = run(&mut g, 64).0[63];
+        }
+        assert!(last.abs() < 1e-3, "{last}");
+        assert_eq!(m.track(0).unwrap().fx().first_free(), Some(0));
+    }
+
+    #[test]
+    fn tracks_are_summed_into_the_master() {
+        let (mut g, m) = graph(&[0.5, 0.25]);
+        let (l, r) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.75));
+        assert!(r[..32].iter().all(|&x| x == -0.75));
+        assert_eq!(l[32], 9.0); // untouched past the block
+        assert_eq!(m.track(0).unwrap().take_peaks(), (0.5, 0.5));
+        assert_eq!(m.master().take_peaks(), (0.75, 0.75));
+    }
+
+    #[test]
+    fn mute_solo_volume_and_pan() {
+        let (mut g, m) = graph(&[0.5, 0.25]);
+        m.track(0).unwrap().set_mute(true);
+        run(&mut g, 32); // ramp down
+        let (l, _) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.25));
+
+        m.track(0).unwrap().set_mute(false);
+        m.track(0).unwrap().set_solo(true);
+        run(&mut g, 32);
+        let (l, _) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.5), "only the soloed track");
+
+        m.track(0).unwrap().set_solo(false);
+        m.track(1).unwrap().set_volume_db(crate::mixer::MIN_VOLUME_DB);
+        m.track(0).unwrap().set_pan(1.0);
+        m.master().set_volume_db(-6.0);
+        run(&mut g, 32);
+        let (l, r) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x.abs() < 1e-6), "panned hard right");
+        let want = -0.5 * crate::mixer::db_to_gain(-6.0);
+        assert!(r[..32].iter().all(|&x| (x - want).abs() < 1e-6));
+    }
+
+    #[test]
+    fn live_midi_follows_the_selection_and_releases_held_notes() {
+        let mut g = Graph::new(64);
+        for name in ["a", "b"] {
+            g.add_track(TrackSetup::new(name, Box::new(TestTone::new(48_000.0)), Sequence::empty()));
+        }
+        let m = g.freeze();
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(5, 0, 60, 100)], 0, 64);
+        assert_eq!(g.tracks[0].events.len(), 1);
+        assert!(g.tracks[1].events.is_empty());
+
+        m.select(1);
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(0, 0, 64, 100)], 0, 64);
+        assert_eq!(g.tracks[0].events.as_slice(), &[MidiEvent::note_off(0, 0, 60)]);
+        assert_eq!(g.tracks[1].events.len(), 1);
+
+        m.select(7); // no such track: the keyboard plays nothing
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(0, 0, 65, 100)], 0, 64);
+        assert_eq!(g.tracks[1].events.as_slice(), &[MidiEvent::note_off(0, 0, 64)]);
+    }
+
+    #[test]
+    fn test_tone_plays_and_releases() {
+        let mut t = TestTone::new(48_000.0);
+        let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
+        t.process(
+            &info(4800),
+            &[MidiEvent::note_on(100, 0, 69, 127)],
+            &mut l,
+            &mut r,
+        );
+        assert!(l[..100].iter().all(|&x| x == 0.0));
+        assert!(l.iter().any(|&x| x.abs() > 0.1));
+
+        t.process(
+            &info(4800),
+            &[MidiEvent::note_off(0, 0, 69)],
+            &mut l,
+            &mut r,
+        );
+        // 50 ms release at 48 kHz = 2400 samples, then silence
+        assert!(l[3000..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn master_limiter_keeps_the_output_below_0_dbfs() {
+        // Two loud tracks, master fader at +6 dB: far over 0 dBFS unlimited.
+        let (mut g, m) = graph(&[0.9, 0.9]);
+        m.master().set_volume_db(6.0);
+        let mut l = vec![0.0; 64];
+        let mut r = vec![0.0; 64];
+        for _ in 0..200 {
+            g.process(&info(64), &mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.abs() <= LIMITER_CEILING + 1e-6));
+        }
+        // and it still passes a quiet signal untouched once it recovers
+        let (mut g, _m) = graph(&[0.1]);
+        for _ in 0..10 {
+            g.process(&info(64), &mut l, &mut r);
+        }
+        assert!(l.iter().all(|&x| (x - 0.1).abs() < 1e-3), "{:?}", &l[..4]);
     }
 }
