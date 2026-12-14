@@ -42,7 +42,16 @@ What it does:
 - **Export**: the song, or one track, to WAV (16, 24 or 32-bit float),
   FLAC, MP3 (320 kbit/s, optional build feature) or MIDI (one MIDI track per
   track, with names and tempo). The reverb and delay ring out at the end.
-  Works from the command line without JACK, or while playing.
+  Works from the command line without JACK, or while playing. Every export
+  is measured (EBU R128 loudness and true peak) and can be brought to a
+  loudness target, such as -14 LUFS for streaming; 16-bit files get
+  noise-shaped dither.
+- **Master bus**: tracks and sends add up in 64-bit floats, then a
+  look-ahead limiter holds the true peak (the peak between samples, as a
+  DAC or an MP3 decoder rebuilds it) under a ceiling, -1 dBTP by default,
+  with 1.75 ms of look-ahead and no clipping. A loudness meter reads the
+  master the way streaming services do: momentary, short-term, integrated,
+  range and true peak.
 - **Window** (`--gui`, build feature `gui`): the same DAW drawn in a small
   window: clips to move, copy and stretch along the song, a piano roll for
   their notes, the mixer with its effects, the synth as knobs with a keyboard,
@@ -127,11 +136,10 @@ lists every synth parameter, `--tempo 128` sets the tempo, `--no-sequence`
 gives one empty track to play live, `--test-tone` uses a plain sine.
 For export: `--loops N` (passes of the song, default 1), `--bars N`,
 `--seconds N` (exact, no tail), `--no-tail`, `--bits 16|24|32` (default 24),
-`--sample-rate HZ`, `--track N|NAME`. Sound: `--audio jack|system` picks
-where it goes (by default JACK when its server runs, else the system
-output), `--device NAME` the system output, `--list-devices` lists them.
-A build with the window opens it when started with no options at all.
-`--help` lists everything.
+`--sample-rate HZ`, `--track N|NAME`, `--normalize LUFS` (bring the song's
+integrated loudness to that target, -40 to -5; the limiter keeps the true
+peak under the ceiling if the gain would push it over), `--dither
+shaped|tpdf|off` (for 16-bit files, default `shaped`). `--help` lists everything.
 
 ### The window
 
@@ -169,7 +177,10 @@ slots, reverb send, pan, mute, solo, a fader and a meter. Click an empty slot
 to add an EQ, compressor or delay; click a full one to set it up in the panel
 on the right (double-click a value for its default), right-click it to bypass
 or remove it. The reverb return's slot opens the shared reverb's settings. A
-thin yellow line under a compressor shows how much it is turning down.
+thin yellow line under a compressor shows how much it is turning down. Right of
+the master, the loudness column shows the short-term loudness in large
+figures (green near -14 LUFS, red above -13), the integrated loudness, range
+and true peak, how much the limiter is holding back, and its ceiling to drag.
 
 The synth page shows the selected track's built-in synth as knobs, grouped as
 the sound flows: oscillator, filter, drive, envelope, LFO, chorus, reverb and
@@ -287,12 +298,15 @@ While it plays without the window, type a command and press Enter:
 | `fx 2 1 preset fuzz` / `fx 2 1 save my fuzz` | load an effect preset into slot 1 / save slot 1's effect as a preset |
 | `fx presets` / `fx presets tape` | the effect presets: built-in ones and yours (`~/.config/mini-daw/fx-presets`) |
 | `meter` | peak levels since the last look |
+| `loudness` / `loudness reset` | the master's loudness (momentary, short-term, integrated LUFS, range, true peak) / measure from now |
+| `limiter` / `limiter -1` | the limiter's ceiling and how much it held back / set the ceiling in dBTP (-12 to 0) |
 | `save-project song.daw` | save the song with the mixer and every sound |
 | `rec` | record what you play into the selected track (starts playback if stopped) |
 | `rec stop` / `rec stop 1/16` | keep the take as a clip on the track / with notes moved to a 1/16 grid (keeps their lengths) |
 | `rec cancel` | drop the take |
 | `export song.wav` | export the song as it is now: `.wav`, `.flac`, `.mp3` or `.mid`; playback goes on |
 | `export bass.mid bass loops 4` | only one track, four passes; also `bars 8`, `bits 16`, `notail` |
+| `export song.wav normalize -14` | export at -14 LUFS integrated; also `dither tpdf` or `dither off` |
 | `set cutoff 800` | change a synth parameter on the selected track (`set filter_type ladder`) |
 | `params` | the selected track's parameters |
 | `preset pad` / `presets` | load a preset / list the built-in and saved ones |
@@ -317,6 +331,7 @@ A project file is plain text too:
 # mini-daw project
 tempo = 120
 master = -3
+limiter.ceiling = -1          # the master limiter's true-peak ceiling, dBTP
 reverb.return = -2            # the shared reverb's return level
 reverb.decay = 2.5            # decay, predelay, damp, lowcut, width
 master.fx1 = eq               # insert effects on the master, fx1 to fx4
@@ -430,6 +445,7 @@ builds include it; their source, this repository, makes that possible). FLAC use
 | --- | --- |
 | `src/engine.rs` | audio-thread loop: commands in, events, graph, clock |
 | `src/graph.rs` | `Node` trait, tracks, mixing into the master, test tone |
+| `src/dsp/` | building blocks: limiter, loudness meter, true peak, oversampling, dither, denormals |
 | `src/mixer.rs` | channel strips shared lock-free: volume, pan, mute, solo, sends, meters |
 | `src/fx/mod.rs` | insert slots, the EQ, compressor and delay, the shared reverb, and their lock-free settings |
 | `src/fx/drive.rs`, `modulation.rs`, `motion.rs` | drive and bitcrusher; chorus, flanger and phaser; auto filter, tremolo and tape |
@@ -492,102 +508,29 @@ the values into the engine only when something changed. The Zig engine
 renders in 8-frame vectors, so a note lands at the start of the next vector
 (at most 7 samples, under 0.2 ms, late), whatever the block size.
 
-### Checked, not just promised
+The master limiter and loudness meter run on the audio thread too: their
+buffers are allocated when the graph is built, the ceiling comes in through
+an atomic, and the meter publishes its readings through atomics a few times
+a second. Every audio thread (JACK's and export's) flushes denormals to zero,
+so a fading reverb tail does not slow the CPU down.
 
-`tests/rt_audit.rs` plays a project with every effect, sends and a
-sidechain through the engine, with live MIDI, transport moves, recording,
-clip swaps, a track added while playing, parameter moves and odd block sizes,
-and fails if the audio thread allocates or frees even once. A counting
-allocator is built into the program too, so the `rt` command and the window
-show the same count while it runs: anything but 0 is a bug.
+## Sound quality
 
-If the engine panics anyway, the callback catches it and plays silence
-instead of taking JACK down; the window and `rt` say so, and the song is
-autosaved at once.
-
-## Real-time setup
-
-mini-daw asks JACK for a real-time thread; whether it gets one is up to the
-system. At start it says so if the audio thread is not real-time, and `rt`
-shows the thread's policy, the load (now and the most), xruns, blocks that
-ran past their time and audio-thread allocations. The window shows the load
-and xruns in the transport bar (hover for the rest).
-
-On Gentoo, as root, once:
-
-```bash
-gpasswd -a "$USER" audio             # then log in again
-cat > /etc/security/limits.d/90-audio.conf <<'LIMITS'
-@audio - rtprio  95
-@audio - memlock unlimited
-LIMITS
-```
-
-Start JACK real-time (`jackd -R ...`, or Realtime in qjackctl's settings).
-`--mlock` keeps mini-daw's memory in RAM so the audio thread never waits on a
-page fault; with `memlock unlimited` it also locks what is mapped later,
-otherwise only what is mapped at start. A low-latency or `PREEMPT` kernel
-(`CONFIG_PREEMPT=y`, or `preempt=full` on a `PREEMPT_DYNAMIC` kernel) and the
-`performance` CPU governor while recording help too. These are settings for
-your machine; mini-daw never changes them itself.
-
-## Finding clicks with eBPF
-
-`tools/rt-trace.sh` watches a running mini-daw with
-[bpftrace](https://github.com/bpftrace/bpftrace). It times every audio block
-against its budget, and for each block that ran late it says why: the thread
-was off the CPU (and which program took it), it slept, it page-faulted, it
-made syscalls or waited on a lock (futex). It also shows how long the audio
-thread waits to be woken, catches every xrun, and prints a summary on Ctrl-C.
-
-It needs bpftrace and a kernel with BPF and uprobes:
-
-```bash
-emerge dev-debug/bpftrace
-# kernel: CONFIG_BPF=y CONFIG_BPF_SYSCALL=y CONFIG_BPF_EVENTS=y
-#         CONFIG_UPROBE_EVENTS=y CONFIG_FTRACE_SYSCALLS=y
-#         CONFIG_DEBUG_INFO_BTF=y (bpftrace reads kernel types from it)
-```
-
-```bash
-mini-daw --project song.daw --play        # in one terminal
-sudo mini-daw/tools/rt-trace.sh           # in another; Ctrl-C to stop
-sudo mini-daw/tools/rt-trace.sh -l 60     # call a block late at 60% of its time
-sudo mini-daw/tools/rt-trace.sh -p PID    # with more than one mini-daw
-```
-
-Reading a late block:
-
-| it says | what to do |
-| --- | --- |
-| preempted by another program | JACK's priority is below that program or an IRQ thread: raise `rtprio`, or lower the other one |
-| page faults | run with `--mlock` |
-| futex / sleeps | something on the audio thread waited for a lock: that is a bug, report it |
-| syscalls | the same: the audio thread must not do I/O |
-| nothing got in its way | the block's own work was too heavy: a bigger buffer, fewer effects, or a lighter patch |
-| slow wakeups | the thread was ready but not run: IRQ threads or another real-time program first |
-
-The release build keeps its symbols (`strip = "debuginfo"`) so the trace can
-find the three trace points (`mini_daw_block_begin`, `mini_daw_block_end`,
-`mini_daw_xrun`), and unwinds on panic (`panic = "unwind"`) so a bug can be
-caught instead of killing the program. The plugin still aborts on a panic at
-the CLAP boundary, as before.
-
-## Saving and crashes
-
-Saves (projects, presets, recorded takes, notes from the piano roll) write a
-new file and rename it over the old one, so a crash mid-save leaves the old
-file whole. Every 2 minutes unsaved changes, including synth sounds and
-unsaved recorded takes, go to `song.daw.autosave` next to the project (for a
-new song, to `~/.local/state/mini-daw/untitled.daw.autosave`); they are also
-kept when you quit or the program hits a bug. Saving the song removes the
-autosave. When one is left over, mini-daw says so at start:
-
-```bash
-mini-daw --project song.daw --recover     # open the autosave instead
-```
-
-Panics are written, with a backtrace, to `~/.local/state/mini-daw/crash.log`.
+- **Summing**: tracks, sends and the reverb return add up in 64-bit floats;
+  the master turns to 32-bit only after that.
+- **Limiter** (`src/dsp/limiter.rs`): true-peak detection with 4x
+  interpolation, 1.5 ms look-ahead, a smooth gain curve and an 80 ms release.
+  The output stays at or under the ceiling, also between samples. Export
+  removes the look-ahead delay, so files start on the beat.
+- **Loudness** (`src/dsp/loudness.rs`): ITU-R BS.1770-4 / EBU R128 with
+  K-weighting and gating; momentary 400 ms, short-term 3 s, integrated,
+  loudness range and true peak. Checked against tones of known loudness at
+  44.1, 48 and 96 kHz to 0.1 LU.
+- **Oversampling** (`src/dsp/oversample.rs`): 2x and 4x with half-band
+  filters, flat to 0.1 dB up to 18 kHz, for effects that bend the waveform
+  (saturation, distortion) so they do not alias.
+- **Dither** (`src/dsp/dither.rs`): TPDF, or TPDF with noise shaping that
+  moves the noise out of 1.5 to 5 kHz, where the ear hears it most.
 
 ## Tests
 

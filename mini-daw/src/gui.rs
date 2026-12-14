@@ -281,6 +281,9 @@ struct App {
     ab: Vec<Option<crate::synth_params::AbBank>>,
     /// The keyboard under the synth page.
     piano: keyboard::Piano,
+    /// The master limiter's gain reduction as shown: jumps down, falls
+    /// back slowly (dB, 0 or below).
+    limiting: f32,
     /// The open dialog, if any.
     dialog: Option<dialogs::Dialog>,
     /// The code page's text and what is wrong in it.
@@ -338,6 +341,7 @@ impl App {
             preset_file: String::new(),
             fx_preset_name: String::new(),
             piano: keyboard::Piano::default(),
+            limiting: 0.0,
             dialog: None,
             code: code_page::CodeState::default(),
             reopen,
@@ -563,6 +567,8 @@ impl App {
         }
         self.meters[n].update(mixer.reverb_return(), dt, now);
         self.meters[n + 1].update(mixer.master(), dt, now);
+        let gr = mixer.master_bus().take_gain_reduction_db();
+        self.limiting = gr.min((self.limiting + 20.0 * dt).min(0.0));
     }
 
     fn transport(&mut self, ui: &mut egui::Ui) {

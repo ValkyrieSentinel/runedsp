@@ -50,6 +50,8 @@ impl App {
                     self.strip(ui, Column::Reverb, height);
                     ui.add_space(8.0);
                     self.strip(ui, Column::Master, height);
+                    ui.add_space(8.0);
+                    self.loudness_column(ui, height);
                 });
             });
         });
@@ -395,6 +397,101 @@ pub(super) fn short_value(spec: &ParamSpec, v: f32) -> String {
         }
         _ => spec.format(v),
     }
+}
+
+/// Loudness for streaming, the usual target.
+const STREAMING_LUFS: f64 = -14.0;
+const LOUDNESS_W: f32 = 150.0;
+
+impl App {
+    /// The master's loudness (EBU R128), the limiter's work and ceiling.
+    fn loudness_column(&mut self, ui: &mut egui::Ui, height: f32) {
+        let mixer = self.handle.mixer().clone();
+        let bus = mixer.master_bus();
+        let r = bus.loudness().reading();
+        let (rect, _) = ui.allocate_exact_size(vec2(LOUDNESS_W, height), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, theme::ROW);
+        let mut c = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 8.0))).layout(Layout::top_down(Align::LEFT)));
+        c.spacing_mut().item_spacing.y = 2.0;
+        c.label(egui::RichText::new("loudness").color(theme::ACCENT));
+        c.add_space(4.0);
+
+        let value = |x: Option<f64>| x.map_or("-".to_string(), |x| format!("{x:.1}"));
+        // the big number: short-term, coloured by how far it is from -14
+        let colour = match r.short_term {
+            Some(x) if x > STREAMING_LUFS + 1.0 => theme::REC,
+            Some(x) if x >= STREAMING_LUFS - 1.0 => theme::PLAY,
+            _ => theme::TEXT,
+        };
+        c.label(egui::RichText::new(value(r.short_term)).size(26.0).monospace().color(colour))
+            .on_hover_text("Short-term loudness: the last 3 seconds, in LUFS. Streaming services play songs at about -14.");
+        small_caption(&mut c, "short-term LUFS");
+        c.add_space(6.0);
+
+        let line = |c: &mut egui::Ui, name: &str, v: String, unit: &str, tip: &str| {
+            c.horizontal(|c| {
+                c.label(egui::RichText::new(name).size(11.0).color(theme::DIM));
+                c.with_layout(Layout::right_to_left(Align::Center), |c| {
+                    c.label(egui::RichText::new(format!("{v} {unit}")).size(12.0).monospace().color(theme::TEXT));
+                });
+            })
+            .response
+            .on_hover_text(tip);
+        };
+        line(&mut c, "integrated", value(r.integrated), "LUFS", "The whole song so far, with quiet parts gated out: the number streaming services go by.");
+        line(&mut c, "momentary", value(r.momentary), "LUFS", "The last 400 ms.");
+        line(&mut c, "range", value(r.range), "LU", "Loudness range (LRA): how far the loudness moves between quiet and loud parts.");
+        let tp_over = r.true_peak_db.is_some_and(|x| x > bus.ceiling_db() as f64 + 0.05);
+        c.horizontal(|c| {
+            c.label(egui::RichText::new("true peak").size(11.0).color(theme::DIM));
+            c.with_layout(Layout::right_to_left(Align::Center), |c| {
+                c.label(
+                    egui::RichText::new(format!("{} dBTP", value(r.true_peak_db)))
+                        .size(12.0)
+                        .monospace()
+                        .color(if tp_over { theme::REC } else { theme::TEXT }),
+                );
+            });
+        })
+        .response
+        .on_hover_text("The highest level between samples since the reset, as a DAC or MP3 decoder rebuilds the wave.");
+        c.add_space(4.0);
+        if c.button("reset").on_hover_text("Measure from now (integrated, range, true peak)").clicked() {
+            bus.loudness().request_reset();
+        }
+
+        c.add_space(12.0);
+        c.label(egui::RichText::new("limiter").color(theme::ACCENT));
+        // gain reduction as a bar growing down from the top, 0 to 12 dB
+        let (bar, _) = c.allocate_exact_size(vec2(LOUDNESS_W - 20.0, 8.0), Sense::hover());
+        c.painter().rect_filled(bar, 1.0, theme::BG);
+        let depth = (-self.limiting / 12.0).clamp(0.0, 1.0);
+        if depth > 0.0 {
+            let w = bar.width() * depth;
+            c.painter().rect_filled(Rect::from_min_size(bar.min, vec2(w, bar.height())), 1.0, theme::SOLO);
+        }
+        small_caption(&mut c, &format!("reducing {:.1} dB", -self.limiting));
+        c.add_space(4.0);
+        c.horizontal(|c| {
+            c.label(egui::RichText::new("ceiling").size(11.0).color(theme::DIM));
+            let mut db = bus.ceiling_db();
+            let resp = c.add(
+                egui::DragValue::new(&mut db)
+                    .range(crate::dsp::limiter::MIN_CEILING_DB..=crate::dsp::limiter::MAX_CEILING_DB)
+                    .speed(0.05)
+                    .fixed_decimals(1)
+                    .suffix(" dBTP"),
+            );
+            if resp.changed() {
+                bus.set_ceiling_db(db);
+            }
+            resp.on_hover_text("No peak, between samples too, passes this. -1 dBTP is what streaming services ask for.");
+        });
+    }
+}
+
+fn small_caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(10.0).color(theme::DIM));
 }
 
 fn small_label(ui: &mut egui::Ui, text: &str) {

@@ -244,6 +244,56 @@ impl Strip {
     }
 }
 
+/// The master bus's own controls and readouts beyond its strip: the
+/// limiter's ceiling and how hard it works, and the loudness meter.
+pub struct MasterBus {
+    ceiling_db: AtomicU32,
+    /// Lowest limiter gain since the last look, as f32 bits.
+    gain_reduction: AtomicU32,
+    loudness: crate::dsp::loudness::Shared,
+}
+
+impl Default for MasterBus {
+    fn default() -> Self {
+        Self {
+            ceiling_db: AtomicU32::new(crate::dsp::limiter::DEFAULT_CEILING_DB.to_bits()),
+            gain_reduction: AtomicU32::new(0f32.to_bits()),
+            loudness: Default::default(),
+        }
+    }
+}
+
+impl MasterBus {
+    /// The limiter's ceiling in dBTP.
+    pub fn ceiling_db(&self) -> f32 {
+        f32::from_bits(self.ceiling_db.load(Ordering::Relaxed))
+    }
+
+    /// Sets the ceiling, clamped to what the limiter allows.
+    pub fn set_ceiling_db(&self, db: f32) {
+        use crate::dsp::limiter::{DEFAULT_CEILING_DB, MAX_CEILING_DB, MIN_CEILING_DB};
+        let db = if db.is_finite() { db.clamp(MIN_CEILING_DB, MAX_CEILING_DB) } else { DEFAULT_CEILING_DB };
+        self.ceiling_db.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The deepest limiting since the last look, in dB (0 when idle).
+    pub fn take_gain_reduction_db(&self) -> f32 {
+        f32::from_bits(self.gain_reduction.swap(0f32.to_bits(), Ordering::Relaxed))
+    }
+
+    pub(crate) fn note_gain_reduction_db(&self, db: f32) {
+        // all values are 0 or below: keep the lowest
+        let _ = self.gain_reduction.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            (db < f32::from_bits(old)).then_some(db.to_bits())
+        });
+    }
+
+    /// The loudness of the master output (EBU R128).
+    pub fn loudness(&self) -> &crate::dsp::loudness::Shared {
+        &self.loudness
+    }
+}
+
 /// The most tracks a song can have; tracks added while it plays count too.
 pub const MAX_TRACKS: usize = 64;
 
@@ -259,6 +309,7 @@ pub struct Mixer {
     reverb: ReverbControls,
     sidechain: SidechainControls,
     selected: AtomicUsize,
+    master_bus: MasterBus,
 }
 
 impl Mixer {
@@ -279,6 +330,7 @@ impl Mixer {
             reverb,
             sidechain: SidechainControls::default(),
             selected: AtomicUsize::new(0),
+            master_bus: MasterBus::default(),
         }
     }
 
@@ -320,6 +372,11 @@ impl Mixer {
 
     pub fn master(&self) -> &Strip {
         &self.master
+    }
+
+    /// The master's limiter and loudness meter.
+    pub fn master_bus(&self) -> &MasterBus {
+        &self.master_bus
     }
 
     /// The track that the live MIDI input plays. Out of range means none.

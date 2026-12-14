@@ -43,14 +43,7 @@ struct Process {
 
 impl ProcessHandler for Process {
     fn process(&mut self, _: &Client, ps: &ProcessScope) -> Control {
-        let _audio = rt::AudioScope::enter();
-        flush_denormals_to_zero();
-        if !self.sched_checked {
-            self.sched_checked = true;
-            if let Some(s) = current_scheduling() {
-                self.status.set_scheduling(s);
-            }
-        }
+        crate::dsp::denormal::flush_to_zero();
         self.live.clear();
         for raw in self.midi_in.iter(ps) {
             if let Some(ev) = MidiEvent::from_bytes(raw.time, raw.bytes) {
@@ -156,61 +149,4 @@ pub fn start(client: Client, engine: Engine, connect: bool) -> Result<RunningJac
         }
     }
     Ok(RunningJack { active })
-}
-
-/// Locks the program's memory in RAM, so the audio thread never waits for a
-/// page to come back from swap or be mapped in the middle of a block (a
-/// classic cause of clicks right after starting). Locks future memory too
-/// only when the memory-lock limit is unlimited, because with a limit later
-/// allocations could fail. Returns what it did, or why it could not.
-pub fn lock_memory() -> Result<&'static str, String> {
-    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
-    // SAFETY: valid out-pointer
-    let unlimited = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) } == 0
-        && lim.rlim_cur == libc::RLIM_INFINITY;
-    let flags = if unlimited {
-        libc::MCL_CURRENT | libc::MCL_FUTURE
-    } else {
-        libc::MCL_CURRENT
-    };
-    // SAFETY: no pointers involved
-    if unsafe { libc::mlockall(flags) } == 0 {
-        Ok(if unlimited {
-            "memory locked (now and future)"
-        } else {
-            "memory locked (what is mapped now)"
-        })
-    } else {
-        Err(format!(
-            "could not lock memory ({}); raise the memlock limit, see \"Real-time setup\" in the README",
-            std::io::Error::last_os_error()
-        ))
-    }
-}
-
-/// Makes the CPU treat denormal floats (tiny values left in filter and echo
-/// tails after a long silence) as zero on this thread. Without it those
-/// values make the math many times slower and the audio crackles. Cheap, so
-/// it is simply set at the start of every callback.
-#[inline]
-fn flush_denormals_to_zero() {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        // MXCSR: FTZ (bit 15) and DAZ (bit 6)
-        let mut csr: u32 = 0;
-        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack));
-        let want = csr | 0x8040;
-        if want != csr {
-            std::arch::asm!("ldmxcsr [{}]", in(reg) &want, options(nostack));
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        // FPCR.FZ (bit 24)
-        let fpcr: u64;
-        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack));
-        if fpcr & (1 << 24) == 0 {
-            std::arch::asm!("msr fpcr, {}", in(reg) fpcr | (1 << 24), options(nomem, nostack));
-        }
-    }
 }

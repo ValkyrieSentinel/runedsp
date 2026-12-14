@@ -7,11 +7,27 @@
 //! transport stops and rendering goes on until the reverb and delay have died
 //! away (the tail), up to `MAX_TAIL_SECONDS`.
 //!
+//! The master limiter looks 1.5 ms ahead, so it delays the sound that
+//! much; export renders that much longer and drops it from the start, so the
+//! file begins on the beat.
+//!
+//! Every audio export is measured (EBU R128 loudness, loudness range, true
+//! peak), and can be brought to a loudness target (`normalize`): the gain is
+//! set from the measured integrated loudness, and if that would push the
+//! true peak over the limiter's ceiling, the limiter runs again on the
+//! result.
+//!
+//! 16-bit files are dithered (noise-shaped TPDF by default, see
+//! `dsp::dither`).
+//!
 //! MIDI export writes what each track plays along the song as one
 //! MIDI track (see `midi_out`).
 
 use std::path::Path;
 
+use crate::dsp::dither::Dither;
+use crate::dsp::limiter::Limiter;
+use crate::dsp::loudness::{self, Reading};
 use crate::engine::{Command, Engine};
 use crate::midi_out::{self, MidiPart};
 use crate::offline;
@@ -89,7 +105,16 @@ pub struct Settings {
     pub tail: bool,
     /// Only this track (an index into the spec's tracks), with its reverb send.
     pub track: Option<usize>,
+    /// How 16-bit files are dithered.
+    pub dither: Dither,
+    /// Bring the file to this integrated loudness, in LUFS (-14 for
+    /// streaming, -23 for broadcast).
+    pub normalize: Option<f32>,
 }
+
+/// Loudness targets can be set between these.
+pub const MIN_TARGET_LUFS: f32 = -40.0;
+pub const MAX_TARGET_LUFS: f32 = -5.0;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -99,6 +124,8 @@ impl Default for Settings {
             length: Length::Loops(1.0),
             tail: true,
             track: None,
+            dither: Dither::default(),
+            normalize: None,
         }
     }
 }
@@ -112,6 +139,11 @@ pub struct Report {
     pub tail_seconds: f64,
     /// Highest sample level in dBFS (audio formats only).
     pub peak_db: Option<f32>,
+    /// The file's loudness, loudness range and true peak (audio formats).
+    pub loudness: Option<Reading>,
+    /// The gain `normalize` applied, in dB, and whether the limiter had to
+    /// run again to keep the true peak under the ceiling.
+    pub normalized: Option<(f32, bool)>,
     /// The tracks in the file.
     pub tracks: Vec<String>,
     pub warnings: Vec<String>,
@@ -131,6 +163,11 @@ pub fn export(spec: &ProjectSpec, path: &Path, settings: &Settings) -> Result<Re
     }
     if !(8_000..=192_000).contains(&settings.sample_rate) {
         return Err(format!("sample rate {} is out of range", settings.sample_rate));
+    }
+    if let Some(t) = settings.normalize
+        && !(MIN_TARGET_LUFS..=MAX_TARGET_LUFS).contains(&t)
+    {
+        return Err(format!("the loudness target should be {MIN_TARGET_LUFS} to {MAX_TARGET_LUFS} LUFS, not {t}"));
     }
     let spec = audible(spec, settings.track)?;
 
@@ -156,16 +193,25 @@ pub fn export(spec: &ProjectSpec, path: &Path, settings: &Settings) -> Result<Re
             seconds,
             tail_seconds: 0.0,
             peak_db: None,
+            loudness: None,
+            normalized: None,
             tracks: names,
             warnings: Vec::new(),
         });
     }
 
-    let audio = render(&spec, settings.sample_rate, seconds, settings.tail)?;
+    let mut audio = render(&spec, settings.sample_rate, seconds, settings.tail)?;
+    let sr = settings.sample_rate as f64;
+    let normalized = match settings.normalize {
+        Some(target) => normalize(&mut audio.left, &mut audio.right, sr, target, spec.limiter_ceiling_db),
+        None => None,
+    };
+    let reading = loudness::measure(&audio.left, &audio.right, sr);
     let bits = settings.bits.unwrap_or(24);
+    let d = settings.dither;
     match format {
-        Format::Wav => write_wav(path, settings.sample_rate, &audio.left, &audio.right, bits)?,
-        Format::Flac => write_flac(path, settings.sample_rate, &audio.left, &audio.right, bits.min(24))?,
+        Format::Wav => offline::write_wav_dithered(path, settings.sample_rate, &audio.left, &audio.right, bits, d)?,
+        Format::Flac => write_flac(path, settings.sample_rate, &audio.left, &audio.right, bits.min(24), d)?,
         Format::Mp3 => write_mp3(path, settings.sample_rate, &audio.left, &audio.right)?,
         Format::Midi => unreachable!(),
     }
@@ -179,6 +225,8 @@ pub fn export(spec: &ProjectSpec, path: &Path, settings: &Settings) -> Result<Re
         seconds,
         tail_seconds: audio.tail_seconds,
         peak_db: Some(20.0 * peak.max(1e-10).log10()),
+        loudness: Some(reading),
+        normalized,
         tracks: spec.tracks.iter().filter(|t| !t.mute).map(|t| t.name.clone()).collect(),
         warnings: audio.warnings,
     })
@@ -233,10 +281,14 @@ struct Audio {
 
 /// Plays the song from the start for `seconds`, then the tail if asked.
 fn render(spec: &ProjectSpec, sr: u32, seconds: f64, tail: bool) -> Result<Audio, String> {
+    // this thread runs the audio, so it gets the audio thread's float mode
+    crate::dsp::denormal::flush_to_zero();
     let (graph, session) = project::build(spec, sr as f64, BLOCK)?;
     let (mut engine, mut handle) = Engine::new(graph, Transport::new(sr as f64, session.tempo));
     handle.send(Command::Play).map_err(|_| "command queue full")?;
-    let frames = (seconds * sr as f64).round() as usize;
+    // the master limiter's look-ahead delays everything this much
+    let latency = crate::graph::Graph::latency_frames(sr as f64);
+    let frames = (seconds * sr as f64).round() as usize + latency;
     let (mut left, mut right) = offline::render(&mut engine, frames, BLOCK);
 
     let mut tail_frames = 0usize;
@@ -270,6 +322,10 @@ fn render(spec: &ProjectSpec, sr: u32, seconds: f64, tail: bool) -> Result<Audio
         }
     }
 
+    // the file starts where the song starts
+    left.drain(..latency.min(left.len()));
+    right.drain(..latency.min(right.len()));
+
     // this thread is the audio thread here, so it runs the shutdown block too
     handle.send(Command::Shutdown).map_err(|_| "command queue full")?;
     let (mut sl, mut sr_) = ([0.0f32; 1], [0.0f32; 1]);
@@ -285,27 +341,41 @@ fn render(spec: &ProjectSpec, sr: u32, seconds: f64, tail: bool) -> Result<Audio
     })
 }
 
-/// Turns float samples into integers of `bits`. At 16 bits a little
-/// triangular noise (TPDF dither, one step wide) hides the rounding steps in
-/// quiet passages; at 24 bits they are far below hearing.
+/// Turns float samples into integers of `bits`, with the default dither
+/// at 16 bits (see `dsp::dither`).
 pub fn quantize(samples: &[f32], bits: u16, seed: u32) -> Vec<i32> {
-    let max = ((1i64 << (bits - 1)) - 1) as f64;
-    let mut state = seed | 1;
-    let mut rand = move || {
-        // xorshift32, uniform in [0, 1)
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state as f64 / 4_294_967_296.0
-    };
-    samples
-        .iter()
-        .map(|&x| {
-            let x = if x.is_finite() { x as f64 } else { 0.0 };
-            let dither = if bits <= 16 { rand() - rand() } else { 0.0 };
-            (x * max + dither).round().clamp(-max - 1.0, max) as i32
-        })
-        .collect()
+    crate::dsp::dither::quantize(samples, bits, Dither::default(), seed)
+}
+
+/// Brings `left` and `right` to `target` LUFS integrated. If the gain
+/// would put the true peak over `ceiling_db`, a fresh limiter at that
+/// ceiling runs over the result. Returns the gain in dB and whether the
+/// limiter ran; None for silence.
+pub fn normalize(left: &mut [f32], right: &mut [f32], sr: f64, target: f32, ceiling_db: f32) -> Option<(f32, bool)> {
+    let before = loudness::measure(left, right, sr);
+    let integrated = before.integrated?;
+    let gain_db = (target as f64 - integrated) as f32;
+    let g = 10f32.powf(gain_db / 20.0);
+    for x in left.iter_mut().chain(right.iter_mut()) {
+        *x *= g;
+    }
+    let peak = before.true_peak_db.map_or(f32::NEG_INFINITY, |p| p as f32 + gain_db);
+    let limited = peak > ceiling_db;
+    if limited {
+        let mut lim = Limiter::new();
+        lim.prepare(sr);
+        lim.set_ceiling_db(ceiling_db);
+        let latency = lim.latency();
+        let n = left.len();
+        let mut l: Vec<f32> = left.iter().copied().chain(std::iter::repeat_n(0.0, latency)).collect();
+        let mut r: Vec<f32> = right.iter().copied().chain(std::iter::repeat_n(0.0, latency)).collect();
+        for (a, b) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
+            lim.process(sr, a, b);
+        }
+        left.copy_from_slice(&l[latency..latency + n]);
+        right.copy_from_slice(&r[latency..latency + n]);
+    }
+    Some((gain_db, limited))
 }
 
 pub fn write_wav(path: &Path, sr: u32, left: &[f32], right: &[f32], bits: u16) -> Result<(), String> {
@@ -316,11 +386,12 @@ pub fn write_wav_24(path: &Path, sr: u32, left: &[f32], right: &[f32]) -> Result
     offline::write_wav_24(path, sr, left, right)
 }
 
-pub fn write_flac(path: &Path, sr: u32, left: &[f32], right: &[f32], bits: u16) -> Result<(), String> {
+pub fn write_flac(path: &Path, sr: u32, left: &[f32], right: &[f32], bits: u16, dither: Dither) -> Result<(), String> {
+    use crate::dsp::dither::quantize;
     use flacenc::component::BitRepr;
     use flacenc::error::Verify;
 
-    let (l, r) = (quantize(left, bits, 1), quantize(right, bits, 2));
+    let (l, r) = (quantize(left, bits, dither, 1), quantize(right, bits, dither, 2));
     let interleaved: Vec<i32> = l.iter().zip(&r).flat_map(|(a, b)| [*a, *b]).collect();
     let config = flacenc::config::Encoder::default()
         .into_verified()
@@ -418,7 +489,7 @@ mod tests {
         let rep = export(&song(), &path, &s).unwrap();
         assert_eq!(rep.seconds, 4.0); // 8 beats at 120 bpm
         assert!(rep.tail_seconds > 0.1 && rep.tail_seconds < MAX_TAIL_SECONDS);
-        assert!(rep.peak_db.unwrap() < -0.2); // the limiter's ceiling
+        assert!(rep.peak_db.unwrap() < -0.99); // the limiter's ceiling, -1 dBTP
 
         let mut r = hound::WavReader::open(&path).unwrap();
         assert_eq!(r.spec().bits_per_sample, 24);
@@ -429,6 +500,47 @@ mod tests {
         assert!(rms(&x[..48_000 * 2]) > 0.01);
         // the last 10 ms are close to silence
         assert!(x[x.len() - 960..].iter().all(|v| v.abs() < 1e-3));
+    }
+
+    #[test]
+    fn the_file_starts_on_the_beat_despite_the_limiter_look_ahead() {
+        // without the latency taken off, the first ~1.75 ms would be silent
+        let path = dir().join("onset.wav");
+        let s = Settings { tail: false, length: Length::Bars(1.0), bits: Some(32), ..Settings::default() };
+        export(&song(), &path, &s).unwrap();
+        let mut r = hound::WavReader::open(&path).unwrap();
+        let x: Vec<f32> = r.samples::<f32>().map(|s| s.unwrap()).collect();
+        let first = x.iter().position(|v| v.abs() > 1e-5).unwrap() / 2;
+        assert!(first < 24, "first sound at frame {first}");
+    }
+
+    #[test]
+    fn exports_are_measured_and_can_be_normalized() {
+        let s = Settings { length: Length::Bars(4.0), ..Settings::default() };
+        let plain = export(&song(), &dir().join("plain.wav"), &s).unwrap();
+        let l = plain.loudness.unwrap();
+        let i = l.integrated.unwrap();
+        assert!((-40.0..-3.0).contains(&i), "{l:?}");
+        assert!(l.true_peak_db.unwrap() <= -1.0 + 0.05, "{l:?}");
+        assert_eq!(plain.normalized, None);
+
+        // quieter than it is: a plain gain, no limiting
+        let s2 = Settings { normalize: Some(-30.0), ..s.clone() };
+        let rep = export(&song(), &dir().join("n30.wav"), &s2).unwrap();
+        let (gain, limited) = rep.normalized.unwrap();
+        assert!(!limited);
+        assert!((gain as f64 - (-30.0 - i)).abs() < 0.01);
+        assert!((rep.loudness.unwrap().integrated.unwrap() + 30.0).abs() < 0.1);
+
+        // far louder: the limiter holds the true peak under the ceiling
+        let s3 = Settings { normalize: Some(-6.0), ..s.clone() };
+        let rep = export(&song(), &dir().join("n6.wav"), &s3).unwrap();
+        assert!(rep.normalized.unwrap().1);
+        let l = rep.loudness.unwrap();
+        assert!(l.true_peak_db.unwrap() <= -1.0 + 0.05, "{l:?}");
+        assert!(l.integrated.unwrap() > i + 3.0, "{l:?}");
+
+        assert!(export(&song(), &dir().join("x.wav"), &Settings { normalize: Some(3.0), ..s }).is_err());
     }
 
     #[test]
@@ -452,9 +564,14 @@ mod tests {
 
     #[test]
     fn dither_is_tiny_and_rounding_is_right() {
-        let q = quantize(&[0.0; 1000], 16, 7);
+        use crate::dsp::dither::{Dither, quantize as q_with};
+        // flat dither: a step either way at most
+        let q = q_with(&[0.0; 1000], 16, Dither::Tpdf, 7);
         assert!(q.iter().all(|v| v.abs() <= 1));
         assert!(q.iter().any(|v| *v != 0)); // it is there
+        // shaped (the default): a few steps, pushed up in frequency
+        let q = quantize(&[0.0; 1000], 16, 7);
+        assert!(q.iter().all(|v| v.abs() <= 4));
         assert_eq!(quantize(&[1.0, -1.0, 2.0, f32::NAN], 24, 1), vec![8_388_607, -8_388_607, 8_388_607, 0]);
     }
 
