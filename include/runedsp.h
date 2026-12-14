@@ -58,6 +58,19 @@ void runedsp_set_sub_waveform(RunedspHandle handle, uint8_t wf);
 void runedsp_set_reverb_mix(RunedspHandle handle, float mix);
 void runedsp_set_reverb_feedback(RunedspHandle handle, float fb);
 void runedsp_set_reverb_damp(RunedspHandle handle, float damp);
+void runedsp_set_lfo_shape(RunedspHandle handle, uint8_t shape);
+void runedsp_set_lfo_sync(RunedspHandle handle, uint8_t choice);
+void runedsp_set_lfo_fade(RunedspHandle handle, float seconds);
+void runedsp_set_lfo_to_cutoff(RunedspHandle handle, float octaves);
+void runedsp_set_lfo_to_pitch(RunedspHandle handle, float semitones);
+void runedsp_set_lfo_to_morph(RunedspHandle handle, float steps);
+void runedsp_set_unison(RunedspHandle handle, uint8_t count);
+void runedsp_set_unison_detune(RunedspHandle handle, float cents);
+void runedsp_set_unison_spread(RunedspHandle handle, float spread);
+void runedsp_set_voice_mode(RunedspHandle handle, uint8_t mode);
+void runedsp_set_glide(RunedspHandle handle, float seconds);
+void runedsp_set_noise(RunedspHandle handle, float level);
+void runedsp_set_clock(RunedspHandle handle, double bpm, double beat);
 void runedsp_process(RunedspHandle handle, float * output_ptr, size_t num_floats);
 
 #ifdef __cplusplus

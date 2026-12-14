@@ -25,7 +25,10 @@ This repository is the sound only: the Zig engine, the effects, a Rust library a
 - **Moog-style 4-pole ladder filter** (ZDF, input saturation, self-oscillates at max resonance)
 - **Asymmetric waveshaper** for distortion
 - **ADSR envelope** with multiple curve shapes
-- **LFO** modulating wavetable morph
+- **Unison**: 1 to 7 detuned copies per voice, spread across the stereo field
+- **Voice modes**: poly, mono and legato, with glide between notes
+- **LFO** with five shapes and fade-in, to cutoff, pitch and wavetable morph, free or synced to the song
+- **Noise** in the voice before the filter
 - **Stereo chorus** with filter and feedback
 - **Sub-oscillator** (-1 or -2 octaves)
 - **Stereo reverb** with damping
@@ -40,7 +43,6 @@ This repository is the sound only: the Zig engine, the effects, a Rust library a
 
 - No anti-aliasing (high notes alias)
 - Reverb is naive (single delay line)
-- No unison/detune
 - No modulation matrix
 - No GUI for the plugin itself yet
 - JACK sometimes hangs
@@ -100,9 +102,8 @@ Rust host (mini-daw) → runedsp crate → Zig (lib.zig) → Speakers
 
 1. BLEP oscillator
 2. FDN reverb
-3. Unison mode
-4. Modulation matrix
-5. egui GUI for the plugin
+3. Modulation matrix
+4. egui GUI for the plugin
 
 ---
 

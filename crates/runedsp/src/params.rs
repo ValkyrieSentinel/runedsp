@@ -38,6 +38,14 @@ pub const fn float(id: &'static str, name: &'static str, min: f32, max: f32, def
 
 const FILTER_TYPES: &[&str] = &["SVF", "Ladder (Moog)"];
 const CURVES: &[&str] = &["Linear", "Exponential", "Logarithmic", "S-Curve"];
+const VOICE_MODES: &[&str] = &["Poly", "Mono", "Legato"];
+const LFO_SHAPES: &[&str] = &["Sine", "Triangle", "Square", "Saw", "Random"];
+/// Same order as `LFO_SYNC_BEATS` in zig_dsp/src/poly.zig.
+const LFO_SYNC: &[&str] = &["Free", "16th", "8th", "Beat", "2 beats", "Bar", "2 bars", "4 bars"];
+
+const fn choice(id: &'static str, name: &'static str, names: &'static [&'static str]) -> ParamSpec {
+    ParamSpec { id, name, min: 0.0, max: (names.len() - 1) as f32, default: 0.0, skew: 1.0, unit: "", kind: ParamKind::Choice(names) }
+}
 
 pub const PARAMS: &[ParamSpec] = &[
     float("gain", "Master Gain", -60.0, 0.0, -6.0, 1.0, " dB"),
@@ -51,6 +59,12 @@ pub const PARAMS: &[ParamSpec] = &[
     float("shaper_asym", "Shaper Asymmetry", -0.5, 0.5, 0.15, 1.0, ""),
     float("morph", "Wavetable Morph", 0.0, 15.0, 0.0, 1.0, ""),
     float("lfo_rate", "LFO Rate", 0.05, 20.0, 1.0, 0.4, " Hz"),
+    choice("lfo_shape", "LFO Shape", LFO_SHAPES),
+    choice("lfo_sync", "LFO Sync", LFO_SYNC),
+    float("lfo_fade", "LFO Fade In", 0.0, 5.0, 0.0, 0.4, " s"),
+    float("lfo_to_cutoff", "LFO -> Cutoff", -4.0, 4.0, 0.0, 1.0, " oct"),
+    float("lfo_to_pitch", "LFO -> Pitch", -12.0, 12.0, 0.0, 1.0, " st"),
+    float("lfo_to_morph", "LFO -> Morph", -15.0, 15.0, 0.0, 1.0, ""),
     float("master_saturation", "Master Dirt", 1.0, 4.0, 1.0, 1.0, ""),
     float("env_attack", "Env Attack", 0.001, 5.0, 0.01, 0.3, " s"),
     float("env_hold", "Env Hold", 0.0, 2.0, 0.0, 0.3, " s"),
@@ -72,6 +86,12 @@ pub const PARAMS: &[ParamSpec] = &[
     float("chorus_feedback", "Chorus Feedback", 0.0, 0.6, 0.35, 1.0, ""),
     float("chorus_mix", "Chorus Mix", 0.0, 1.0, 0.5, 1.0, ""),
     float("chorus_filter", "Chorus Filter", 500.0, 8000.0, 3000.0, 0.3, " Hz"),
+    ParamSpec { id: "unison", name: "Unison Voices", min: 1.0, max: 7.0, default: 1.0, skew: 1.0, unit: "", kind: ParamKind::Int },
+    float("unison_detune", "Unison Detune", 0.0, 100.0, 25.0, 1.0, " ct"),
+    float("unison_spread", "Unison Width", 0.0, 1.0, 0.8, 1.0, ""),
+    choice("voice_mode", "Voice Mode", VOICE_MODES),
+    float("glide", "Glide", 0.0, 2.0, 0.0, 0.4, " s"),
+    float("noise", "Noise", 0.0, 1.0, 0.0, 1.0, ""),
     float("sub_level", "Sub Level", 0.0, 1.0, 0.0, 1.0, ""),
     ParamSpec { id: "sub_octave", name: "Sub Octave", min: 1.0, max: 2.0, default: 1.0, skew: 1.0, unit: "", kind: ParamKind::Int },
     ParamSpec { id: "sub_waveform", name: "Sub Wave", min: 0.0, max: 2.0, default: 0.0, skew: 1.0, unit: "", kind: ParamKind::Int },
