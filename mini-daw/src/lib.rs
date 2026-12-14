@@ -17,6 +17,8 @@
 //! - `gui` (feature `gui`): the window
 //! - `export`: the song (or one track) to WAV, FLAC, MP3 or MIDI
 //! - `midi_out`: clips to a MIDI file
+//! - `dsp`: oversampling, true peak, the master limiter, the loudness meter,
+//!   dither
 //!
 //! Real-time rule for everything called from `Engine::process`: no
 //! allocation, no locks, no I/O. Buffers are sized up front.
@@ -25,6 +27,7 @@
 pub mod builtin_synth;
 pub mod clap_host;
 pub mod control;
+pub mod dsp;
 pub mod engine;
 pub mod event;
 pub mod export;

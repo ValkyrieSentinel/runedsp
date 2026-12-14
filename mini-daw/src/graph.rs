@@ -7,13 +7,17 @@
 //! track's insert effects, the strip's volume, pan, mute and solo, and sums
 //! into the master. Each track's post-fader send feeds one shared reverb,
 //! whose return (a strip of its own) joins the master too. The master runs
-//! its own insert effects, then its fader and a safety limiter.
+//! its own insert effects, then its fader, a look-ahead true-peak limiter
+//! and the loudness meter. Tracks, sends and the master sum in 64-bit
+//! floats, so many tracks add up with no rounding build-up.
 //!
 //! Tracks are added before the engine starts. On the audio thread the graph
 //! never allocates.
 
 use std::sync::Arc;
 
+use crate::dsp::limiter::Limiter;
+use crate::dsp::loudness;
 use crate::event::{EventBuffer, MidiEvent};
 use crate::fx::{FxChain, FxClock, Reverb, ReverbControls};
 use crate::mixer::{MAX_TRACKS, Mixer, Ramp, Strip, db_to_gain};
@@ -261,7 +265,18 @@ pub struct Graph {
     send_r: Vec<f32>,
     wet_l: Vec<f32>,
     wet_r: Vec<f32>,
-    limiter: Limiter,
+    /// The 64-bit sums of the master and of the reverb send.
+    sum_l: Vec<f64>,
+    sum_r: Vec<f64>,
+    sum_send_l: Vec<f64>,
+    sum_send_r: Vec<f64>,
+    limiter: Box<Limiter>,
+    loudness: Box<loudness::Meter>,
+    loudness_steps: u64,
+    /// The limiter's ceiling until `freeze` hands it to the mixer.
+    pending_ceiling_db: f32,
+    #[cfg(test)]
+    limiter_bypass: bool,
     /// The track live MIDI went to last block.
     live_track: usize,
     max_frames: usize,
@@ -289,7 +304,16 @@ impl Graph {
             send_r: vec![0.0; max_frames],
             wet_l: vec![0.0; max_frames],
             wet_r: vec![0.0; max_frames],
-            limiter: Limiter::default(),
+            sum_l: vec![0.0; max_frames],
+            sum_r: vec![0.0; max_frames],
+            sum_send_l: vec![0.0; max_frames],
+            sum_send_r: vec![0.0; max_frames],
+            limiter: Box::new(Limiter::new()),
+            loudness: Box::new(loudness::Meter::new(48_000.0)),
+            loudness_steps: 0,
+            pending_ceiling_db: crate::dsp::limiter::DEFAULT_CEILING_DB,
+            #[cfg(test)]
+            limiter_bypass: false,
             live_track: 0,
             max_frames,
             longest_clip: 4.0,
@@ -351,6 +375,28 @@ impl Graph {
     /// Sets the master fader's starting level.
     pub fn set_master_volume_db(&mut self, db: f32) {
         self.master_strip().set_volume_db(db);
+    }
+
+    /// Sets the master limiter's ceiling in dBTP (before or after the
+    /// engine is built).
+    pub fn set_limiter_ceiling_db(&mut self, db: f32) {
+        match &self.mixer {
+            Some(m) => m.master_bus().set_ceiling_db(db),
+            None => self.pending_ceiling_db = db,
+        }
+    }
+
+    /// Takes the master limiter out, and its delay with it, so tests of the
+    /// routing see each block's sum at once.
+    #[cfg(test)]
+    pub(crate) fn bypass_limiter(&mut self) {
+        self.limiter_bypass = true;
+    }
+
+    /// How many samples the master chain delays the sound (the limiter's
+    /// look-ahead) at `sample_rate`.
+    pub fn latency_frames(sample_rate: f64) -> usize {
+        crate::dsp::limiter::latency_frames(sample_rate)
     }
 
     /// A track's strip: its controls before the engine starts, the mixer's
@@ -418,6 +464,7 @@ impl Graph {
         }
         let (master, reverb_return, reverb) = self.pending.take().expect("not frozen yet");
         let mixer = Arc::new(Mixer::new(strips, master, reverb_return, reverb));
+        mixer.master_bus().set_ceiling_db(self.pending_ceiling_db);
         // a route set before the engine started (a project's sidechain)
         // becomes the controls' route, which from now on steer it
         if let Some(sc) = &self.sidechain
@@ -554,12 +601,6 @@ impl Graph {
             .min(master_r.len());
         let master_l = &mut master_l[..n];
         let master_r = &mut master_r[..n];
-        master_l.fill(0.0);
-        master_r.fill(0.0);
-        let send_l = &mut self.send_l[..n];
-        let send_r = &mut self.send_r[..n];
-        send_l.fill(0.0);
-        send_r.fill(0.0);
         let mixer = self.mixer.as_deref();
         let any_solo = mixer.is_some_and(|m| m.any_solo());
 
@@ -591,40 +632,65 @@ impl Graph {
             master_fx,
             reverb,
             reverb_ramp,
+            send_l,
+            send_r,
             wet_l,
             wet_r,
+            sum_l,
+            sum_r,
+            sum_send_l,
+            sum_send_r,
             limiter,
+            loudness,
+            loudness_steps,
             ..
         } = self;
+        #[cfg(test)]
+        let bypass = self.limiter_bypass;
+        #[cfg(not(test))]
+        let bypass = false;
 
         if let Some(m) = mixer {
             Self::sync_sidechain_from_mixer(sidechain, m);
         }
         apply_sidechain(sidechain.as_mut(), tracks.as_mut_slice(), n, info.sample_rate);
 
+        // the tracks and the send add up in 64 bits
+        let (sum_l, sum_r) = (&mut sum_l[..n], &mut sum_r[..n]);
+        let (sum_send_l, sum_send_r) = (&mut sum_send_l[..n], &mut sum_send_r[..n]);
+        sum_l.fill(0.0);
+        sum_r.fill(0.0);
+        sum_send_l.fill(0.0);
+        sum_send_r.fill(0.0);
         for (i, t) in tracks.iter_mut().enumerate() {
             let l = &t.left[..n];
             let r = &t.right[..n];
             for j in 0..n {
-                master_l[j] += l[j];
-                master_r[j] += r[j];
+                sum_l[j] += l[j] as f64;
+                sum_r[j] += r[j] as f64;
             }
             // post-fader send: follows the fader, mute and solo
             let strip = mixer.and_then(|m| m.track(i));
             let to = strip.map_or(0.0, |s| send_gain(s, any_solo));
             if to != 0.0 || t.send_gain != 0.0 {
-                let step = (to - t.send_gain) / n.max(1) as f32;
-                let mut g = t.send_gain;
+                let step = (to - t.send_gain) as f64 / n.max(1) as f64;
+                let mut g = t.send_gain as f64;
                 for j in 0..n {
                     g += step;
-                    send_l[j] += l[j] * g;
-                    send_r[j] += r[j] * g;
+                    sum_send_l[j] += l[j] as f64 * g;
+                    sum_send_r[j] += r[j] as f64 * g;
                 }
             }
             t.send_gain = to;
         }
 
         if let Some(m) = mixer {
+            let send_l = &mut send_l[..n];
+            let send_r = &mut send_r[..n];
+            for j in 0..n {
+                send_l[j] = sum_send_l[j] as f32;
+                send_r[j] = sum_send_r[j] as f32;
+            }
             let wet_l = &mut wet_l[..n];
             let wet_r = &mut wet_r[..n];
             reverb.process(m.reverb(), info.sample_rate, send_l, send_r, wet_l, wet_r);
@@ -632,9 +698,15 @@ impl Graph {
             let (pl, pr) = reverb_ramp.apply(ret.target_gains(false), wet_l, wet_r);
             ret.note_peaks(pl, pr);
             for j in 0..n {
-                master_l[j] += wet_l[j];
-                master_r[j] += wet_r[j];
+                sum_l[j] += wet_l[j] as f64;
+                sum_r[j] += wet_r[j] as f64;
             }
+        }
+        for j in 0..n {
+            master_l[j] = sum_l[j] as f32;
+            master_r[j] = sum_r[j] as f32;
+        }
+        if let Some(m) = mixer {
             master_fx.process_at(m.master().fx(), &FxClock::from(info), master_l, master_r);
         }
         let (target, master) = match mixer {
@@ -647,7 +719,32 @@ impl Graph {
         if let Some(m) = master {
             m.note_peaks(pl, pr);
         }
-        limiter.process(info.sample_rate, master_l, master_r);
+        if let Some(m) = mixer {
+            limiter.set_ceiling_db(m.master_bus().ceiling_db());
+        }
+        if !bypass {
+            limiter.process(info.sample_rate, master_l, master_r);
+        }
+
+        // what leaves the master, measured as the listener gets it
+        if let Some(m) = mixer {
+            let bus = m.master_bus();
+            bus.note_gain_reduction_db(limiter.take_gain_reduction_db());
+            if loudness.sample_rate() != info.sample_rate {
+                loudness.prepare(info.sample_rate);
+                *loudness_steps = 0;
+            }
+            if bus.loudness().take_reset() {
+                loudness.reset();
+                *loudness_steps = 0;
+                bus.loudness().publish(&loudness::Reading::default());
+            }
+            loudness.process(master_l, master_r);
+            if loudness.steps() != *loudness_steps {
+                *loudness_steps = loudness.steps();
+                bus.loudness().publish(&loudness.reading());
+            }
+        }
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -657,58 +754,8 @@ impl Graph {
     }
 }
 
-/// Peak ceiling of the master output, about -0.3 dBFS.
-pub const LIMITER_CEILING: f32 = 0.966;
-
-/// Safety limiter on the master bus. The master fader goes up to +6 dB and
-/// the tracks sum, so without it the output could pass 0 dBFS and clip hard
-/// in the sound card. Stereo-linked, instant attack (no sample ever passes
-/// the ceiling) and a smooth release, so in normal use it does nothing.
-#[derive(Clone, Copy)]
-struct Limiter {
-    gain: f32,
-    release_coeff: f32,
-    rate: f64,
-}
-
-impl Default for Limiter {
-    fn default() -> Self {
-        Self {
-            gain: 1.0,
-            release_coeff: 0.0,
-            rate: 0.0,
-        }
-    }
-}
-
-impl Limiter {
-    fn process(&mut self, sample_rate: f64, l: &mut [f32], r: &mut [f32]) {
-        if sample_rate != self.rate {
-            self.rate = sample_rate;
-            // ~150 ms back to unity gain
-            self.release_coeff = 1.0 - (-1.0 / (0.15 * sample_rate as f32)).exp();
-        }
-        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
-            let peak = a.abs().max(b.abs());
-            self.gain += (1.0 - self.gain) * self.release_coeff;
-            if peak * self.gain > LIMITER_CEILING {
-                self.gain = LIMITER_CEILING / peak;
-            }
-            // NaN or inf would stick in `gain`; silence the sample instead.
-            if !self.gain.is_finite() {
-                self.gain = 1.0;
-            }
-            *a *= self.gain;
-            *b *= self.gain;
-            if !a.is_finite() {
-                *a = 0.0;
-            }
-            if !b.is_finite() {
-                *b = 0.0;
-            }
-        }
-    }
-}
+/// The master limiter's default ceiling, in dBTP.
+pub use crate::dsp::limiter::DEFAULT_CEILING_DB as LIMITER_CEILING_DB;
 
 /// A track's send gain right now: off when the track is muted or silenced
 /// by another track's solo, since the send is taken after the fader.
@@ -872,7 +919,16 @@ mod tests {
         }
     }
 
+    /// A graph of constant tracks with the master limiter bypassed, so
+    /// each block's sum comes out at once.
     fn graph(consts: &[f32]) -> (Graph, Arc<Mixer>) {
+        let (mut g, m) = limited_graph(consts);
+        g.bypass_limiter();
+        (g, m)
+    }
+
+    /// The same with the limiter (and its look-ahead delay) in place.
+    fn limited_graph(consts: &[f32]) -> (Graph, Arc<Mixer>) {
         let mut g = Graph::new(64);
         for (i, c) in consts.iter().enumerate() {
             g.add_track(TrackSetup::new(format!("t{i}"), Box::new(Const(*c)), Sequence::empty()));
@@ -910,6 +966,7 @@ mod tests {
         g.add_track(TrackSetup::new("click", Box::new(Click(0)), Sequence::empty()));
         g.add_track(TrackSetup::new("other", Box::new(Const(0.0)), Sequence::empty()));
         let m = g.freeze();
+        g.bypass_limiter();
         setup(&m);
         let mut energy = 0.0;
         for b in 0..blocks {
@@ -1051,19 +1108,73 @@ mod tests {
     #[test]
     fn master_limiter_keeps_the_output_below_0_dbfs() {
         // Two loud tracks, master fader at +6 dB: far over 0 dBFS unlimited.
-        let (mut g, m) = graph(&[0.9, 0.9]);
+        let (mut g, m) = limited_graph(&[0.9, 0.9]);
         m.master().set_volume_db(6.0);
         let mut l = vec![0.0; 64];
         let mut r = vec![0.0; 64];
         for _ in 0..200 {
             g.process(&info(64), &mut l, &mut r);
-            assert!(l.iter().chain(&r).all(|x| x.abs() <= LIMITER_CEILING + 1e-6));
+            let ceiling = 10f32.powf(LIMITER_CEILING_DB / 20.0);
+            assert!(l.iter().chain(&r).all(|x| x.abs() <= ceiling + 1e-6));
         }
+        assert!(m.master_bus().take_gain_reduction_db() < -6.0);
         // and it still passes a quiet signal untouched once it recovers
-        let (mut g, _m) = graph(&[0.1]);
+        let (mut g, _m) = limited_graph(&[0.1]);
         for _ in 0..10 {
             g.process(&info(64), &mut l, &mut r);
         }
         assert!(l.iter().all(|&x| (x - 0.1).abs() < 1e-3), "{:?}", &l[..4]);
+    }
+
+    #[test]
+    fn the_limiter_ceiling_follows_the_mixer() {
+        let (mut g, m) = limited_graph(&[0.9, 0.9]);
+        m.master_bus().set_ceiling_db(-6.0);
+        let mut l = vec![0.0; 64];
+        let mut r = vec![0.0; 64];
+        for _ in 0..50 {
+            g.process(&info(64), &mut l, &mut r);
+        }
+        assert!(l.iter().all(|x| x.abs() <= 0.502), "{:?}", &l[..4]);
+        m.master_bus().set_ceiling_db(20.0); // clamped to 0 dBTP
+        assert_eq!(m.master_bus().ceiling_db(), 0.0);
+    }
+
+    #[test]
+    fn many_quiet_tracks_sum_without_rounding_build_up() {
+        // one loud track and 59 very quiet ones: in f32 each quiet one is
+        // under half a step of the running sum and is lost; in f64 they add
+        let levels: Vec<f32> = std::iter::once(0.5).chain(std::iter::repeat_n(1e-8, 59)).collect();
+        let (mut g, m) = limited_graph(&levels);
+        m.master_bus().set_ceiling_db(0.0);
+        let mut l = vec![0.0; 64];
+        let mut r = vec![0.0; 64];
+        for _ in 0..20 {
+            g.process(&info(64), &mut l, &mut r);
+        }
+        let exact = levels.iter().map(|&x| x as f64).sum::<f64>() as f32;
+        let f32_sum = levels.iter().fold(0.0f32, |a, &x| a + x);
+        assert_ne!(f32_sum, exact, "pick levels where f32 rounding shows");
+        assert_eq!(l[63], exact);
+    }
+
+    #[test]
+    fn the_loudness_meter_reads_the_master_output_and_resets() {
+        let (mut g, m) = limited_graph(&[0.1]);
+        let mut l = vec![0.0; 64];
+        let mut r = vec![0.0; 64];
+        for _ in 0..1_000 {
+            g.process(&info(64), &mut l, &mut r);
+        }
+        // a constant 0.1 is DC, which the K-weighting's high-pass removes:
+        // the meter sees only its start, far quieter than its peak says
+        let reading = m.master_bus().loudness().reading();
+        assert!(reading.integrated.is_some_and(|x| x < -30.0), "{reading:?}");
+        // true peak: 0.1 is -20 dBFS; the step at its start rings a little
+        // above that between samples, as any band-limited step does
+        assert!(reading.true_peak_db.is_some_and(|x| (-20.05..-18.0).contains(&x)), "{reading:?}");
+        m.master_bus().loudness().request_reset();
+        g.process(&info(64), &mut l, &mut r);
+        assert_eq!(m.master_bus().loudness().reading().true_peak_db, None);
     }
 }
