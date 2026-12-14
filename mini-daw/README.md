@@ -44,7 +44,8 @@ What it does:
 - **Window** (`--gui`, build feature `gui`): the same DAW drawn in a small
   window: clips to move, copy and stretch along the song, a piano roll for
   their notes, the mixer with its effects, the synth as knobs with a keyboard,
-  and dialogs to open, save and export.
+  a code page to write notes and a sound as text, and dialogs to open, save
+  and export.
 
 ## Build and run
 
@@ -119,7 +120,7 @@ top sets the clip's length. Every change is heard at once and saved as
 came from stays as it was; Ctrl+S keeps it in the song.
 
 Tab (or the switch on top) goes from page to page: arrange, piano roll,
-mixer, synth.
+mixer, synth, code.
 
 The mixer page has a column
 per track, then the reverb return and the master, each with its four effect
@@ -144,6 +145,35 @@ plays it while the synth page is open: Z S X D C V G B H N J M is the lowest
 octave shown, Q 2 W 3 E R 5 T 6 Y 7 U and I 9 O 0 P the next, and Left and
 Right move the octaves. Those letters then play notes instead of their
 shortcuts, so record with the button on top. `vel` sets how hard they play.
+
+The code page takes notes and a sound written as text:
+
+```text
+track bass          # which track (else the picked one)
+at 5                # the bar the clip starts at (else the playhead's bar)
+preset moog-bass    # start from a preset (else from the sound as it is)
+cutoff = 800        # any synth parameter, by its id
+save preset my-bass # keep the sound under a name, as on the synth page
+
+v100 c2/8 c2 eb2 r g2/2 | (c2/8 g1)x2 [c3 eb3 g3]/2 |
+```
+
+A note is its name and octave (`c4` is middle C, `eb2`, `f#3`) and its length
+after a slash: `/1` a whole bar, `/4` a quarter, `/8` an eighth, `/12` an
+eighth triplet, a dot for half as long again (`/4.`); with no length it is as
+long as the note before. `r` is a rest, `[c3 eb3 g3]` a chord (its length
+after the `]`), `( ... )x2` a repeat, `v80` how hard the next notes play (1 to
+127), `|` a bar line (a warning says if a bar isn't 4 beats) and `#` a comment.
+Mistakes are underlined, and listed under the text with their line.
+
+Ctrl+Enter (or `apply`) puts the notes in a clip and the sound in the track's
+synth. The clip replaces the clip picked on that track; with none picked, or
+with an `at` line, it goes in at that bar, over whatever was there. The notes
+are saved as `TRACK-code1.mid` next to the project, so the clip it replaced
+stays as it was. `from clip` writes the picked clip and its track's sound as
+code (one line of notes and chords at a time: a note still held when the next
+starts is cut short there; the log says how many notes changed), and `back`
+returns to the code from before.
 
 The `file` menu on the left of the transport opens, saves and exports, in
 dialogs drawn in the window: each shows a folder with its files (double-click
@@ -179,7 +209,8 @@ already. The default build leaves the window out.
 | M / S | mute / solo the selected track |
 | + / - | zoom the song in / out (Ctrl+wheel zooms around the pointer, Shift+wheel scrolls) |
 | F | follow the playhead or not |
-| Tab | next page: arrange, piano roll (the picked clip), mixer, synth |
+| Tab | next page: arrange, piano roll (the picked clip), mixer, synth, code |
+| Ctrl+Enter | on the code page: put the notes and the sound in |
 | Del / Ctrl+D / Enter | on the arrange page: delete, copy or edit the picked clip |
 | click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
@@ -369,12 +400,14 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/offline.rs` | render to memory and WAV |
 | `src/export.rs` | export to WAV, FLAC, MP3 and MIDI, with the tail |
 | `src/midi_out.rs` | clips to a MIDI file |
+| `src/notation.rs` | notes and a synth sound as text: reading it, clips back to text |
 | `src/control.rs` | the typed commands, recording and export, shared by the terminal and the window |
 | `src/gui.rs` | the window (feature `gui`): transport, arrange view, command line |
 | `src/gui/mixer_page.rs` | the window's mixer page and effect settings |
 | `src/gui/synth_page.rs` | the window's synth page |
 | `src/gui/items.rs` | the clips along the arrange page's lanes |
 | `src/gui/roll.rs` | the window's piano roll |
+| `src/gui/code_page.rs` | the window's code page |
 | `src/main.rs` | command line |
 
 ## Real-time rules

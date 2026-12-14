@@ -30,7 +30,7 @@ It also has a small DAW of its own, [mini-daw](mini-daw/README.md), with the syn
 - **Sub-oscillator** (-1 or -2 octaves)
 - **Stereo reverb** with damping
 - **Rust ↔ Zig FFI** via nih-plug
-- **mini-daw**: a small DAW with the synth built in, JACK output, effects, projects and export, and a light window (egui): arrange view with clips, piano roll, mixer, synth knobs and an on-screen keyboard
+- **mini-daw**: a small DAW with the synth built in, JACK output, effects, projects and export, and a light window (egui): arrange view with clips, piano roll, mixer, synth knobs, an on-screen keyboard and a page to write notes and sounds as code
 
 ---
 
