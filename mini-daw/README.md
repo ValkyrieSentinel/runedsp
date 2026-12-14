@@ -209,9 +209,11 @@ While it runs on JACK, type a command and press Enter:
 | `send 2 -12` | track 2's send to the reverb in dB (`send 2 off`) |
 | `reverb` / `reverb decay 3` | the reverb's settings / change one (`reverb return -2`: its return level) |
 | `fx 2` | track 2's effects (`fx master` for the master's) |
-| `fx 2 add eq` | put an effect in the first free slot: `eq`, `comp` or `delay` |
+| `fx 2 add eq` | put an effect in the first free slot (see the list below), or a preset: `fx 2 add warm tape` |
 | `fx 2 1 low_gain 3` / `fx 2 1` | change / show a setting of the effect in slot 1 (a compressor also shows its gain reduction) |
 | `fx 2 1 bypass` / `fx 2 1 remove` | switch the effect off and on / empty the slot |
+| `fx 2 1 preset fuzz` / `fx 2 1 save my fuzz` | load an effect preset into slot 1 / save slot 1's effect as a preset |
+| `fx presets` / `fx presets tape` | the effect presets: built-in ones and yours (`~/.config/mini-daw/fx-presets`) |
 | `meter` | peak levels since the last look |
 | `save-project song.daw` | save the song with the mixer and every sound |
 | `rec` | record what you play into the selected track (starts playback if stopped) |
@@ -264,6 +266,8 @@ fx2.threshold = -20           # makeup, mix
 fx3 = delay                   # sync (free, 1/16, 1/8t, 1/8, 1/8., 1/4t,
 fx3.sync = 1/8.               # 1/4, 1/4., 1/2), time (ms, when free),
 fx3.feedback = 0.3            # feedback, mix, pingpong, tone, lowcut
+fx4 = autofilter              # see "Effects" below for every effect
+fx4.sync = 1/8
 
 [track keys]
 instrument = plugin
@@ -295,6 +299,46 @@ filter_type = ladder
 ladder_resonance = 2.2
 ```
 
+### Effects
+
+Every track and the master have four insert slots; the reverb is shared
+through the sends. In a project file each slot is `fxN = ID` and its
+settings `fxN.SETTING = VALUE`; `fx 2 1` in the terminal shows them all.
+
+| id | what it does | settings |
+| --- | --- | --- |
+| `eq` | low cut, low and high shelf, mid bell | lowcut, low_freq, low_gain, mid_freq, mid_gain, mid_q, high_freq, high_gain |
+| `comp` | compressor | threshold, ratio, attack, release, knee, makeup, mix |
+| `delay` | echoes in time with the song, ping-pong | sync, time, feedback, mix, pingpong, tone, lowcut |
+| `drive` | saturation and distortion: `tape`, `tube`, `hard` clip or `fold` (wavefolder), antialiased | mode, drive, asym, lowcut, tone, output, mix |
+| `crush` | bitcrusher: fewer bits, lower sample rate | bits, rate, mix |
+| `chorus` | one to three moving copies, wide | rate, depth, delay, voices, feedback, width, mix |
+| `flanger` | short moving echo with feedback, the jet sweep | sync, rate, depth, delay, feedback, width, mix |
+| `phaser` | moving notches from 2 to 12 allpass stages | sync, rate, stages, freq, depth, feedback, width, mix |
+| `autofilter` | lowpass, highpass or bandpass that sweeps with an LFO and follows the level | type, cutoff, resonance, sync, rate, shape, depth, env, drive, mix |
+| `tremolo` | volume pulsing in time; `spread` 1 makes it an autopan | sync, rate, shape, depth, spread |
+| `tape` | wow, flutter, soft saturation, dull top, hiss (runs 4.5 ms late) | wow, wow_rate, flutter, saturation, tone, hiss, mix |
+
+`sync` takes `free` (then `rate` in Hz counts), `1/16`, `1/8`, `1/4`, `1/2`,
+`1 bar`, `2 bars` or `4 bars` (a bar is four beats). While the song plays a
+synced LFO lines up with the bar, so a tremolo is loudest and a filter most
+open on the beat. LFO shapes: `sine`, `triangle`, `saw up`, `saw down`,
+`square`, `random`. In the autofilter `depth` and `env` are in octaves above
+the cutoff; a negative `env` closes the filter on loud notes.
+
+Effect presets keep one slot's effect and settings. Built in: tube warmth,
+dirty bass, fuzz, wavefolder, 8-bit, lofi crunch, 80s chorus, wide chorus,
+jet flanger, slow phaser, pumping filter, wobble 1/8, gate 1/16, autopan 1/4,
+warm tape, worn cassette. In the window, the open effect's panel has a
+preset menu (built-in ones first, then yours) and a box to save it under a
+name. Yours go to `~/.config/mini-daw/fx-presets/NAME.fx`:
+
+```
+fx = phaser
+sync = 1 bar
+feedback = 0.5
+```
+
 Builds without parts:
 `--no-default-features --features jack` (no Zig needed, plugin or test tone
 only), `--no-default-features --features builtin-synth` (offline rendering
@@ -311,7 +355,9 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/engine.rs` | audio-thread loop: commands in, events, graph, clock |
 | `src/graph.rs` | `Node` trait, tracks, mixing into the master, test tone |
 | `src/mixer.rs` | channel strips shared lock-free: volume, pan, mute, solo, sends, meters |
-| `src/fx.rs` | insert slots, the EQ, compressor and delay, the shared reverb, and their lock-free settings |
+| `src/fx/mod.rs` | insert slots, the EQ, compressor and delay, the shared reverb, and their lock-free settings |
+| `src/fx/drive.rs`, `modulation.rs`, `motion.rs` | drive and bitcrusher; chorus, flanger and phaser; auto filter, tremolo and tape |
+| `src/fx/lfo.rs`, `presets.rs` | the LFO and song clock the moving effects share; effect presets |
 | `src/project.rs` | project files, the demo song, building tracks from a project |
 | `src/builtin_synth.rs` | RuneDSP as a graph node, through the Zig engine's C API |
 | `src/synth_params.rs` | parameter table, lock-free parameter values, presets, MIDI CC map |

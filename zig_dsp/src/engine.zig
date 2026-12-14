@@ -339,7 +339,7 @@ pub const Voice = struct {
         self.drive_now += (self.drive_target - self.drive_now) * self.smooth_vector;
         self.dst.setDrive(self.drive_now);
 
-        var clicks: [VECTOR_SIZE]f32 = @splat(0.0);
+        var clicks: [VECTOR_SIZE]f32 = [_]f32{0.0} ** VECTOR_SIZE;
         if (self.kick_env.isEnabled()) {
             const k = self.kick_env.stepVector(self.base_freq);
             self.osc.setFrequency(k.freq);
