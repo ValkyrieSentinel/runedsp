@@ -1,5 +1,5 @@
-# Builds and tests mini-daw and the plugin on Linux, Windows and macOS for
-# every pull request and every push to master.
+# Builds and tests the engine, the library and the plugin on Linux, Windows
+# and macOS for every pull request and every push to master.
 name: CI
 
 on:
@@ -16,21 +16,11 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux
-            os: ubuntu-22.04
-            # JACK and the system output both
-            features: --features gui,system-audio,mp3
-          - name: windows
-            os: windows-latest
-            features: --no-default-features --features builtin-synth,system-audio,gui,mp3
-          - name: macos
-            os: macos-latest
-            features: --no-default-features --features builtin-synth,system-audio,gui,mp3
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,21 +31,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci
-      - name: Linux libraries
-        if: matrix.name == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libjack-jackd2-dev libasound2-dev pkg-config
-      - name: Build mini-daw
-        run: cargo build --release -p mini-daw ${{ matrix.features }}
-      - name: Test mini-daw
-        run: cargo test --release -p mini-daw ${{ matrix.features }}
+      - name: Test the library
+        run: cargo test --release --workspace
+      - name: Test the library without the Zig engine
+        run: cargo test --release -p runedsp --no-default-features
       - name: Build the plugin
-        run: cargo build --release -p runedsp
+        run: cargo build --release -p runedsp-plugin
       # Zig 0.14 cannot link its own test programs against the newest macOS
       # system libraries; the engine's math is the same everywhere, and the
       # Rust tests above already run it on macOS
       - name: Test the Zig engine
-        if: matrix.name != 'macos'
+        if: runner.os != 'macOS'
         shell: bash
         run: for f in zig_dsp/src/*.zig; do echo "$f"; zig test -lc "$f"; done

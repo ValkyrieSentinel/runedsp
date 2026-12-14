@@ -1,0 +1,18 @@
+[package]
+name = "runedsp-plugin"
+version = "0.2.0"
+edition = "2021"
+authors = ["ValkyrieSentinel <valkyriesentinel@gmail.com>"]
+description = "RuneDSP as a CLAP/VST3 plugin"
+license = "MIT"
+publish = false
+
+[lib]
+# The plugin file stays librunedsp.so / runedsp.dll / librunedsp.dylib.
+name = "runedsp"
+crate-type = ["cdylib"]
+
+[dependencies]
+runedsp-sys = { path = "../crates/runedsp-sys" }
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
+atomic_float = "0.1"
