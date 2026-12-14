@@ -1,0 +1,20 @@
+[package]
+name = "runedsp"
+version = "0.2.0"
+edition = "2024"
+description = "RuneDSP synth engine and effects as a Rust library over a stable C interface"
+license = "MIT"
+publish = false
+
+[features]
+default = ["synth"]
+# The Zig engine behind `Synth`. Needs `zig` 0.14 (on PATH, or ZIG=...).
+# Without it the library is the parameters and the effects, pure Rust.
+synth = ["dep:runedsp-sys"]
+
+[dependencies]
+runedsp-sys = { path = "../runedsp-sys", optional = true }
+
+[[test]]
+name = "synth"
+required-features = ["synth"]

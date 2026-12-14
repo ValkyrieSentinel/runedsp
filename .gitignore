@@ -20,4 +20,3 @@ Thumbs.db
 # Logs
 *.log
 /tmp/
-/dist/

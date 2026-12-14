@@ -13,16 +13,7 @@ You send it MIDI notes, it gives you sound. Under the hood it's doing SIMD-vecto
 
 I started this because I wanted to understand how synthesizers actually work — not just turn knobs in Serum, but write the math myself. Then it got out of hand and now it's a real plugin.
 
-It also has a small DAW of its own, [mini-daw](mini-daw/README.md), with the synth built in and a light window to make songs in.
-
----
-
-## Download
-
-mini-daw with its window and the RuneDSP plugin, built for Linux, Windows and
-macOS: see the [releases page](https://github.com/ValkyrieSentinel/runedsp/releases)
-and [mini-daw/README.md](mini-daw/README.md#download) for how to start it.
-No JACK needed: it plays through the system's own sound output.
+This repository is the sound only: the Zig engine, the effects, a Rust library around them and the plugin. The small DAW that uses it, mini-daw, lives in its own repository, [ValkyrieSentinel/mini-daw](https://github.com/ValkyrieSentinel/mini-daw).
 
 ---
 
@@ -39,7 +30,9 @@ No JACK needed: it plays through the system's own sound output.
 - **Sub-oscillator** (-1 or -2 octaves)
 - **Stereo reverb** with damping
 - **Rust ↔ Zig FFI** via nih-plug
-- **mini-daw**: a small DAW with the synth built in, JACK or system sound output, effects, projects and export, and a light window (egui): arrange view with clips, piano roll, mixer, synth knobs and an on-screen keyboard
+- **Effects** as a library: EQ, compressor, delay, drive, crush, chorus, flanger, phaser, auto-filter, tremolo, tape, reverb
+- **Clean-sound building blocks**: oversampling, true-peak look-ahead limiter, EBU R128 loudness, dither, denormals flushed to zero
+- **Stable C interface** (`include/runedsp.h`) with a version number and the latency a host needs for delay compensation
 
 ---
 
@@ -49,7 +42,7 @@ No JACK needed: it plays through the system's own sound output.
 - Reverb is naive (single delay line)
 - No unison/detune
 - No modulation matrix
-- No GUI for the plugin itself yet (mini-daw has its own window)
+- No GUI for the plugin itself yet
 - JACK sometimes hangs
 - Probably memory leaks
 
@@ -63,25 +56,34 @@ Rust handles plugin lifecycle and MIDI. Zig handles the hot DSP loop with SIMD. 
 
 ## How to build
 
+Needs Rust and Zig 0.14 (`zig` on PATH, or set `ZIG` to its path).
+
 ```bash
 git clone https://github.com/ValkyrieSentinel/runedsp.git
 cd runedsp
-cargo build --release
+cargo build --release -p runedsp-plugin
 cp target/release/librunedsp.so ~/.clap/runedsp.clap
 chmod +x ~/.clap/runedsp.clap
+cargo test --workspace
 ```
 
-mini-daw, with its window (needs Zig 0.14, plus the JACK and ALSA dev files on Linux):
+---
 
-```bash
-cargo build --release -p mini-daw --features gui,system-audio
-./target/release/mini-daw
+## Layout
+
+- `zig_dsp/`: the engine in Zig (voices, oscillators, filters, envelopes, chorus, sub, reverb)
+- `include/runedsp.h`: its C interface, for hosts in any language
+- `crates/runedsp-sys`: builds `zig_dsp` and declares the same C functions for Rust
+- `crates/runedsp`: the library a Rust host uses: `Synth`, `params` (parameters and presets), `fx` (effects), `dsp` (limiter, loudness, oversampling, dither, FTZ/DAZ), the `Processor` trait with `latency_samples()` and `reset()`
+- `plugin/`: the CLAP/VST3 plugin (nih-plug)
+
+A host depends on the library by git tag:
+
+```toml
+runedsp = { git = "https://github.com/ValkyrieSentinel/runedsp", tag = "v0.2.0" }
 ```
 
-On Windows and macOS build it without JACK:
-`cargo build --release -p mini-daw --no-default-features --features builtin-synth,system-audio,gui`.
-
-Everything else about it (the terminal commands, the window's pages and keys, export, what it needs on Linux) is in [mini-daw/README.md](mini-daw/README.md).
+`runedsp_abi_version()` goes up when a C function changes or is removed (adding one keeps it); `Synth::new` refuses an engine of another version. The crate version goes up with any change a host has to follow. Without its default feature `synth` the crate is pure Rust (parameters, effects, dsp) and needs no Zig.
 
 ---
 
@@ -89,7 +91,7 @@ Everything else about it (the terminal commands, the window's pages and keys, ex
 
 ```text
 Reaper → Rust (nih-plug) → Zig (lib.zig) → Zig (poly.zig) → Zig (engine.zig) → Speakers
-mini-daw (window or terminal) → engine thread (JACK or system output) → Zig engine built in, or a CLAP plugin → Speakers
+Rust host (mini-daw) → runedsp crate → Zig (lib.zig) → Speakers
 ```
 
 ---

@@ -1,0 +1,12 @@
+[package]
+name = "runedsp-sys"
+version = "0.2.0"
+edition = "2024"
+description = "Raw C interface of the RuneDSP Zig engine, built from zig_dsp with `zig`"
+license = "MIT"
+publish = false
+links = "runedsp"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"

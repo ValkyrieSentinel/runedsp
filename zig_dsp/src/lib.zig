@@ -15,6 +15,23 @@ fn logStep(step: [*:0]const u8) void {
     }
 }
 
+/// Version of this C interface. It goes up when a function changes or is
+/// removed; adding a function does not change it. Hosts check it at start.
+pub const ABI_VERSION: u32 = 1;
+
+export fn runedsp_abi_version() u32 {
+    return ABI_VERSION;
+}
+
+/// Samples of delay between a note going in and its sound coming out, for
+/// the host's plugin delay compensation (PDC). The engine renders in
+/// vectors of 8 frames with no lookahead, so this is 0 today; anything that
+/// adds lookahead (oversampling, a lookahead limiter) must report it here.
+export fn runedsp_latency_samples(handle: ?*anyopaque) u32 {
+    _ = handle;
+    return 0;
+}
+
 export fn runedsp_init(sample_rate: f32) ?*anyopaque {
     logStep("1. Початок runedsp_init");
     const allocator = std.heap.page_allocator;
