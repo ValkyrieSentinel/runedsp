@@ -10,7 +10,7 @@ publish = false
 clap-sys = "0.6"
 flacenc = { version = "0.5", default-features = false, features = ["par"] }
 ctrlc = { version = "3", optional = true }
-eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
 hound = "3.5"
 jack = { version = "0.14", optional = true }
 libc = { version = "0.2", optional = true }

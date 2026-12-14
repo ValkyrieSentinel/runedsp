@@ -100,16 +100,34 @@ impl App {
             job.wrap.max_width = wrap;
             ui.painter().layout_job(job)
         };
+        let mut clip_action = None;
         egui::ScrollArea::vertical().id_salt("code").max_height(editor_h).auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_sized(
+            let r = ui.add_sized(
                 [ui.available_width(), editor_h],
                 egui::TextEdit::multiline(&mut self.code.text)
+                    .id_salt("code-editor")
                     .code_editor()
                     .lock_focus(true)
                     .desired_width(f32::INFINITY)
                     .layouter(&mut layouter),
             );
+            r.context_menu(|ui| {
+                for (label, action) in [
+                    ("Cut", ClipAction::Cut),
+                    ("Copy", ClipAction::Copy),
+                    ("Paste", ClipAction::Paste),
+                    ("Select all", ClipAction::SelectAll),
+                ] {
+                    if ui.button(label).clicked() {
+                        clip_action = Some((r.id, action));
+                        ui.close();
+                    }
+                }
+            });
         });
+        if let Some((id, action)) = clip_action {
+            editor_clipboard(&ctx, id, action, self.code.text.chars().count());
+        }
         if !self.code.problems.is_empty() {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("code-problems").max_height(problems_h).show(ui, |ui| {
@@ -126,7 +144,9 @@ impl App {
         if from_clip {
             self.code_from_clip();
         }
-        if apply && !errors {
+        if apply && errors {
+            self.say("the code has mistakes (marked in red); fix them, then apply");
+        } else if apply {
             self.apply_code();
         }
         if open_roll {
@@ -171,6 +191,10 @@ impl App {
                 let start = self.session.tracks[*track].spec.items[*item].start;
                 format!("on {}: replaces the clip at bar {}", name(*track), bar_of(start))
             }
+            Target::New { track, bar } if self.item_sel.is_none() => format!(
+                "on {}: a new clip at bar {bar} (pick a clip on arrange to replace it instead)",
+                name(*track)
+            ),
             Target::New { track, bar } => format!("on {}: a new clip at bar {bar}", name(*track)),
             Target::SoundOnly { track } => format!("on {}: the sound only", name(*track)),
             Target::Nothing => String::new(),
@@ -326,6 +350,35 @@ impl App {
             ));
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ClipAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// The editor's right-click menu. The click on the menu may take the focus,
+/// so the editor gets it back first; cut, copy and paste then reach it as
+/// clipboard events on the next frame, the same way the keys do.
+fn editor_clipboard(ctx: &egui::Context, id: egui::Id, action: ClipAction, chars: usize) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    let cmd = match action {
+        ClipAction::Cut => egui::ViewportCommand::RequestCut,
+        ClipAction::Copy => egui::ViewportCommand::RequestCopy,
+        ClipAction::Paste => egui::ViewportCommand::RequestPaste,
+        ClipAction::SelectAll => {
+            use eframe::egui::text::{CCursor, CCursorRange};
+            if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+                state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(chars))));
+                state.store(ctx, id);
+            }
+            return;
+        }
+    };
+    ctx.send_viewport_cmd(cmd);
 }
 
 /// Colours for the code: comments dim, the setting words and knob names in
