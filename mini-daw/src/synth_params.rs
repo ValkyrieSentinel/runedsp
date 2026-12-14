@@ -327,7 +327,10 @@ impl AbBank {
         }
     }
 
+    /// Switches to the other slot. What the knobs are at now is kept in the
+    /// slot being left first, so going back finds it as it was.
     pub fn toggle(&mut self, params: &SynthParams) -> AbSlot {
+        self.store_current(params);
         self.active = match self.active {
             AbSlot::A => {
                 self.b.apply_to(params);
@@ -341,7 +344,11 @@ impl AbBank {
         self.active
     }
 
+    /// Switches to `slot`, keeping the knobs as they are now in the one left.
     pub fn select(&mut self, slot: AbSlot, params: &SynthParams) {
+        if slot != self.active {
+            self.store_current(params);
+        }
         self.active = slot;
         match self.active {
             AbSlot::A => self.a.apply_to(params),
@@ -558,5 +565,23 @@ mod tests {
 
         ab.select(AbSlot::B, &s);
         assert_eq!(s.get_by_id("cutoff"), Some(4200.0));
+    }
+
+    #[test]
+    fn ab_keeps_what_was_changed_in_each_slot() {
+        let p = SynthParams::new();
+        let cutoff = index_of("cutoff").unwrap();
+        p.set_text("cutoff", "500").unwrap();
+        let mut ab = AbBank::new(&p);
+        p.set_text("cutoff", "900").unwrap(); // tweaked A
+        assert_eq!(ab.toggle(&p), AbSlot::B);
+        assert_eq!(p.get(cutoff), 500.0); // B is the sound from before
+        p.set_text("cutoff", "1500").unwrap(); // tweaked B
+        assert_eq!(ab.toggle(&p), AbSlot::A);
+        assert_eq!(p.get(cutoff), 900.0);
+        ab.select(AbSlot::B, &p);
+        assert_eq!(p.get(cutoff), 1500.0);
+        ab.select(AbSlot::B, &p);
+        assert_eq!(p.get(cutoff), 1500.0);
     }
 }

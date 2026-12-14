@@ -11,11 +11,12 @@
 //!
 //! Tracks are added before the engine starts. On the audio thread the graph
 //! never allocates.
+
 use std::sync::Arc;
 
 use crate::event::{EventBuffer, MidiEvent};
 use crate::fx::{FxChain, Reverb, ReverbControls};
-use crate::mixer::{Mixer, Ramp, Strip, db_to_gain};
+use crate::mixer::{MAX_TRACKS, Mixer, Ramp, Strip, db_to_gain};
 use crate::sequence::{Sequence, Sequencer, note_bits};
 
 /// Max events per track per block (live MIDI plus the clip). Anything past
@@ -30,6 +31,10 @@ pub struct SidechainDetector {
     pub attack_ms: f32,
     pub release_ms: f32,
     env: f32,
+    /// The attack and release coefficients, and the times and sample rate
+    /// they were worked out for, so `exp` runs only when those change.
+    coeffs: (f32, f32),
+    coeffs_for: (f32, f32, f64),
 }
 
 impl SidechainDetector {
@@ -51,6 +56,8 @@ impl SidechainDetector {
                 90.0
             },
             env: 0.0,
+            coeffs: (1.0, 1.0),
+            coeffs_for: (f32::NAN, f32::NAN, f64::NAN),
         }
     }
 
@@ -64,9 +71,14 @@ impl SidechainDetector {
         if amt <= 0.0 {
             return 1.0;
         }
-        let sr = sample_rate.max(1.0) as f32;
-        let atk = 1.0 - (-1.0 / (self.attack_ms.max(0.1) * 0.001 * sr)).exp();
-        let rel = 1.0 - (-1.0 / (self.release_ms.max(1.0) * 0.001 * sr)).exp();
+        if self.coeffs_for != (self.attack_ms, self.release_ms, sample_rate) {
+            let sr = sample_rate.max(1.0) as f32;
+            let atk = 1.0 - (-1.0 / (self.attack_ms.max(0.1) * 0.001 * sr)).exp();
+            let rel = 1.0 - (-1.0 / (self.release_ms.max(1.0) * 0.001 * sr)).exp();
+            self.coeffs = (atk, rel);
+            self.coeffs_for = (self.attack_ms, self.release_ms, sample_rate);
+        }
+        let (atk, rel) = self.coeffs;
 
         let det = det_l.abs().max(det_r.abs()).min(1.0);
         let coeff = if det > self.env { atk } else { rel };
@@ -211,6 +223,29 @@ struct Track {
     live_notes: [u128; 16],
 }
 
+/// A track built off the audio thread, to add to a running engine with
+/// `EngineHandle::add_track`.
+pub struct NewTrack(Track);
+
+impl NewTrack {
+    /// Allocates everything the track needs. `max_frames` is the engine's
+    /// (`EngineHandle::max_frames`).
+    pub fn new(t: TrackSetup, max_frames: usize) -> Self {
+        Self(Track {
+            name: t.name,
+            node: t.node,
+            sequencer: Sequencer::new(t.clip),
+            events: EventBuffer::with_capacity(EVENT_CAPACITY),
+            left: vec![0.0; max_frames],
+            right: vec![0.0; max_frames],
+            ramp: Ramp::default(),
+            fx: FxChain::new(max_frames),
+            send_gain: 0.0,
+            live_notes: [0; 16],
+        })
+    }
+}
+
 pub struct Graph {
     tracks: Vec<Track>,
     strips: Vec<Strip>,
@@ -274,7 +309,7 @@ impl Graph {
     }
 
     /// Adds a track and returns its index. Not for the audio thread, and only
-    /// before the engine is built.
+    /// before the engine is built (see `NewTrack` for later).
     pub fn add_track(&mut self, t: TrackSetup) -> usize {
         assert!(self.mixer.is_none(), "tracks are added before the engine starts");
         let strip = Strip::new(t.volume_db, t.pan);
@@ -285,19 +320,32 @@ impl Graph {
         if self.tracks.is_empty() || len > self.longest_clip {
             self.longest_clip = len;
         }
-        self.tracks.push(Track {
-            name: t.name,
-            node: t.node,
-            sequencer: Sequencer::new(t.clip),
-            events: EventBuffer::with_capacity(EVENT_CAPACITY),
-            left: vec![0.0; self.max_frames],
-            right: vec![0.0; self.max_frames],
-            ramp: Ramp::default(),
-            fx: FxChain::new(self.max_frames),
-            send_gain: 0.0,
-            live_notes: [0; 16],
-        });
+        self.tracks.push(NewTrack::new(t, self.max_frames).0);
         self.tracks.len() - 1
+    }
+
+    /// Puts a track built on the control side in place, on the audio thread.
+    /// Its strip must already be in the mixer. Hands it back if there is no
+    /// room (`freeze` made room for `MAX_TRACKS` without allocating here).
+    // handed back whole on purpose: boxing it would free the box on the
+    // audio thread, which must not free memory
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn push_track(&mut self, t: NewTrack) -> Result<(), NewTrack> {
+        let mut t = t.0;
+        if self.tracks.len() == self.tracks.capacity() || t.left.len() < self.max_frames {
+            return Err(NewTrack(t));
+        }
+        if let Some(m) = &self.mixer
+            && let Some(s) = m.track(self.tracks.len())
+        {
+            let any_solo = m.any_solo();
+            let (l, r) = s.target_gains(any_solo && !s.is_soloed());
+            t.ramp = Ramp { l, r };
+            t.send_gain = send_gain(s, any_solo);
+        }
+        self.longest_clip = self.longest_clip.max(t.sequencer.sequence().length_beats());
+        self.tracks.push(t);
+        Ok(())
     }
 
     /// Sets the master fader's starting level.
@@ -362,8 +410,23 @@ impl Graph {
             return m.clone();
         }
         let strips = std::mem::take(&mut self.strips);
+        // room for tracks added while playing, so pushing one never allocates
+        self.tracks.reserve(MAX_TRACKS.saturating_sub(self.tracks.len()));
+        // a route for the mixer's sidechain controls to steer, off until used
+        if !matches!(&self.sidechain, Some(sc) if sc.target_tracks.len() == 1) {
+            self.sidechain = Some(Sidechain::new(0, vec![0]).with_params(0.0, 2.0, 90.0));
+        }
         let (master, reverb_return, reverb) = self.pending.take().expect("not frozen yet");
         let mixer = Arc::new(Mixer::new(strips, master, reverb_return, reverb));
+        // a route set before the engine started (a project's sidechain)
+        // becomes the controls' route, which from now on steer it
+        if let Some(sc) = &self.sidechain
+            && let [target] = sc.target_tracks.as_slice()
+            && sc.detector.amount > 0.0
+        {
+            let d = &sc.detector;
+            mixer.sidechain().set_route(sc.source_track, *target, d.amount, d.attack_ms, d.release_ms);
+        }
         // start at the faders' levels instead of fading in from silence
         let any_solo = mixer.any_solo();
         for (t, s) in self.tracks.iter_mut().zip(mixer.tracks()) {
@@ -463,12 +526,13 @@ impl Graph {
         if ctl.is_enabled() {
             let src = ctl.src_track();
             let dst = ctl.dst_track();
-            let need_route = match sidechain.as_ref() {
-                Some(sc) => sc.source_track != src || sc.target_tracks.as_slice() != [dst],
-                None => true,
-            };
-            if need_route {
-                *sidechain = Some(Sidechain::new(src, vec![dst]));
+            // `freeze` made a one-target route, so this changes it in place
+            // instead of allocating a new one on the audio thread
+            if let Some(sc) = sidechain.as_mut()
+                && let [target] = sc.target_tracks.as_mut_slice()
+            {
+                sc.source_track = src;
+                *target = dst;
             }
             if let Some(sc) = sidechain.as_mut() {
                 sc.detector.amount = ctl.amount();
@@ -817,11 +881,7 @@ mod tests {
     fn graph(consts: &[f32]) -> (Graph, Arc<Mixer>) {
         let mut g = Graph::new(64);
         for (i, c) in consts.iter().enumerate() {
-            g.add_track(TrackSetup::new(
-                format!("t{i}"),
-                Box::new(Const(*c)),
-                Sequence::empty(),
-            ));
+            g.add_track(TrackSetup::new(format!("t{i}"), Box::new(Const(*c)), Sequence::empty()));
         }
         let m = g.freeze();
         (g, m)
@@ -832,5 +892,184 @@ mod tests {
         g.begin_block();
         g.process(&info(frames), &mut l, &mut r);
         (l, r)
+    }
+
+    /// One click on both sides in the fourth block (after the mixer's ramps
+    /// have reached the settings), then silence.
+    struct Click(u32);
+    impl Node for Click {
+        fn name(&self) -> &str {
+            "click"
+        }
+        fn process(&mut self, _: &BlockInfo, _: &[MidiEvent], l: &mut [f32], r: &mut [f32]) {
+            self.0 += 1;
+            if self.0 == 4 {
+                l[0] = 0.5;
+                r[0] = 0.5;
+            }
+        }
+    }
+
+    /// Energy of the master after the click, over `blocks` blocks of 64.
+    fn tail_energy(setup: impl Fn(&Mixer), blocks: usize) -> f32 {
+        let mut g = Graph::new(64);
+        g.add_track(TrackSetup::new("click", Box::new(Click(0)), Sequence::empty()));
+        g.add_track(TrackSetup::new("other", Box::new(Const(0.0)), Sequence::empty()));
+        let m = g.freeze();
+        setup(&m);
+        let mut energy = 0.0;
+        for b in 0..blocks {
+            let (l, r) = run(&mut g, 64);
+            if b > 3 {
+                energy += l.iter().chain(&r).map(|x| x * x).sum::<f32>();
+            }
+        }
+        energy
+    }
+
+    #[test]
+    fn sends_feed_the_reverb_after_the_fader() {
+        let blocks = 48_000 / 64;
+        assert_eq!(tail_energy(|_| {}, blocks), 0.0, "no send, no reverb");
+        let wet = tail_energy(|m| { m.track(0).unwrap().set_send_db(0.0); }, blocks);
+        assert!(wet > 1e-6, "{wet}");
+        let quieter = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(0).unwrap().set_volume_db(-20.0);
+        }, blocks);
+        assert!((quieter / wet - 0.01).abs() < 0.002, "follows the fader: {}", quieter / wet);
+        let muted = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(0).unwrap().set_mute(true);
+        }, blocks);
+        assert_eq!(muted, 0.0);
+        let soloed_away = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.track(1).unwrap().set_solo(true);
+        }, blocks);
+        assert_eq!(soloed_away, 0.0);
+        let returned_off = tail_energy(|m| {
+            m.track(0).unwrap().set_send_db(0.0);
+            m.reverb_return().set_mute(true);
+        }, blocks);
+        assert_eq!(returned_off, 0.0);
+    }
+
+    #[test]
+    fn track_and_master_inserts_run() {
+        use crate::fx::FxKind;
+        let (mut g, m) = graph(&[0.5]);
+        let slot = &m.master().fx().slots()[0];
+        slot.set_kind(Some(FxKind::Eq));
+        slot.set_text("lowcut", "1000").unwrap();
+        // a constant is pure DC: the master's low cut removes it
+        let mut last = 1.0;
+        for _ in 0..200 {
+            last = run(&mut g, 64).0[63];
+        }
+        assert!(last.abs() < 1e-3, "{last}");
+        assert_eq!(m.track(0).unwrap().fx().first_free(), Some(0));
+    }
+
+    #[test]
+    fn tracks_are_summed_into_the_master() {
+        let (mut g, m) = graph(&[0.5, 0.25]);
+        let (l, r) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.75));
+        assert!(r[..32].iter().all(|&x| x == -0.75));
+        assert_eq!(l[32], 9.0); // untouched past the block
+        assert_eq!(m.track(0).unwrap().take_peaks(), (0.5, 0.5));
+        assert_eq!(m.master().take_peaks(), (0.75, 0.75));
+    }
+
+    #[test]
+    fn mute_solo_volume_and_pan() {
+        let (mut g, m) = graph(&[0.5, 0.25]);
+        m.track(0).unwrap().set_mute(true);
+        run(&mut g, 32); // ramp down
+        let (l, _) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.25));
+
+        m.track(0).unwrap().set_mute(false);
+        m.track(0).unwrap().set_solo(true);
+        run(&mut g, 32);
+        let (l, _) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x == 0.5), "only the soloed track");
+
+        m.track(0).unwrap().set_solo(false);
+        m.track(1).unwrap().set_volume_db(crate::mixer::MIN_VOLUME_DB);
+        m.track(0).unwrap().set_pan(1.0);
+        m.master().set_volume_db(-6.0);
+        run(&mut g, 32);
+        let (l, r) = run(&mut g, 32);
+        assert!(l[..32].iter().all(|&x| x.abs() < 1e-6), "panned hard right");
+        let want = -0.5 * crate::mixer::db_to_gain(-6.0);
+        assert!(r[..32].iter().all(|&x| (x - want).abs() < 1e-6));
+    }
+
+    #[test]
+    fn live_midi_follows_the_selection_and_releases_held_notes() {
+        let mut g = Graph::new(64);
+        for name in ["a", "b"] {
+            g.add_track(TrackSetup::new(name, Box::new(TestTone::new(48_000.0)), Sequence::empty()));
+        }
+        let m = g.freeze();
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(5, 0, 60, 100)], 0, 64);
+        assert_eq!(g.tracks[0].events.len(), 1);
+        assert!(g.tracks[1].events.is_empty());
+
+        m.select(1);
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(0, 0, 64, 100)], 0, 64);
+        assert_eq!(g.tracks[0].events.as_slice(), &[MidiEvent::note_off(0, 0, 60)]);
+        assert_eq!(g.tracks[1].events.len(), 1);
+
+        m.select(7); // no such track: the keyboard plays nothing
+        g.begin_block();
+        g.route_live(&[MidiEvent::note_on(0, 0, 65, 100)], 0, 64);
+        assert_eq!(g.tracks[1].events.as_slice(), &[MidiEvent::note_off(0, 0, 64)]);
+    }
+
+    #[test]
+    fn test_tone_plays_and_releases() {
+        let mut t = TestTone::new(48_000.0);
+        let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
+        t.process(
+            &info(4800),
+            &[MidiEvent::note_on(100, 0, 69, 127)],
+            &mut l,
+            &mut r,
+        );
+        assert!(l[..100].iter().all(|&x| x == 0.0));
+        assert!(l.iter().any(|&x| x.abs() > 0.1));
+
+        t.process(
+            &info(4800),
+            &[MidiEvent::note_off(0, 0, 69)],
+            &mut l,
+            &mut r,
+        );
+        // 50 ms release at 48 kHz = 2400 samples, then silence
+        assert!(l[3000..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn master_limiter_keeps_the_output_below_0_dbfs() {
+        // Two loud tracks, master fader at +6 dB: far over 0 dBFS unlimited.
+        let (mut g, m) = graph(&[0.9, 0.9]);
+        m.master().set_volume_db(6.0);
+        let mut l = vec![0.0; 64];
+        let mut r = vec![0.0; 64];
+        for _ in 0..200 {
+            g.process(&info(64), &mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.abs() <= LIMITER_CEILING + 1e-6));
+        }
+        // and it still passes a quiet signal untouched once it recovers
+        let (mut g, _m) = graph(&[0.1]);
+        for _ in 0..10 {
+            g.process(&info(64), &mut l, &mut r);
+        }
+        assert!(l.iter().all(|&x| (x - 0.1).abs() < 1e-3), "{:?}", &l[..4]);
     }
 }

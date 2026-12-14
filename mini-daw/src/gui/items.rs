@@ -317,7 +317,11 @@ impl App {
             return;
         };
         let len = item.beats(song);
-        let at = self.session.add_item(t, ItemSpec { start: item.end(song), length: Some(len), ..item }, clip);
+        let start = item.end(song);
+        // the copy replaces whatever was under it, so duplicating twice
+        // doesn't stack two copies on the same beats
+        self.session.clear_range(t, start, start + len);
+        let at = self.session.add_item(t, ItemSpec { start, length: Some(len), ..item }, clip);
         self.item_sel = Some((t, at));
     }
 

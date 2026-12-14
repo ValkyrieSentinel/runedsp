@@ -1,3 +1,11 @@
+//! The control side shared by the terminal and the window: typed commands,
+//! recording takes and starting exports. Everything here runs on the control
+//! thread and reaches the engine only through atomics and the engine's
+//! lock-free queues, so the audio thread never waits on it.
+//!
+//! Commands write their answers to a [`Console`] instead of stdout, so the
+//! terminal prints them and the window shows them.
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -7,9 +15,11 @@ use crate::fx::{FxChainControls, FxKind, REVERB_PARAMS};
 use crate::midi_out::{self, MidiPart};
 use crate::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
 use crate::project::{self, ClipSpec, InstrumentSpec, ItemSpec, Session, TrackSpec};
-use crate::sequence::{SeqEvent, Sequence};
+use crate::sequence::{DEMO_CLIPS, SeqEvent, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, SynthParams};
 
+/// Where commands write their answers. Cheap to clone; clones share the same
+/// lines, so an export running on another thread can report back.
 #[derive(Clone, Default)]
 pub struct Console {
     lines: Arc<Mutex<Vec<String>>>,
@@ -22,17 +32,22 @@ impl Console {
         }
     }
 
+    /// Takes every line written since the last call, oldest first.
     pub fn drain(&self) -> Vec<String> {
         self.lines.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
     }
 }
 
+/// `say!(con, "...", args)`: like `println!`, into a [`Console`].
 macro_rules! say {
     ($con:expr, $($arg:tt)*) => {
         $con.say(format!($($arg)*))
     };
 }
 
+/// Turns a path typed on the command line into an absolute one, so it still
+/// points at the same file when written into a project somewhere else.
+/// points at the same file when written into a project somewhere else.
 pub fn absolute(p: impl Into<PathBuf>) -> PathBuf {
     let p = p.into();
     std::path::absolute(&p).unwrap_or(p)
@@ -82,6 +97,7 @@ pub fn clip_text(c: &ClipSpec, beats: f64) -> String {
     format!("{what} ({} bars)", trim(beats / 4.0))
 }
 
+/// What a track plays along the song, in a few words.
 pub fn items_text(t: &crate::project::SessionTrack) -> String {
     match (t.spec.items.as_slice(), t.clips.as_slice()) {
         ([], _) => "no clip".into(),
@@ -163,36 +179,29 @@ pub fn print_status(con: &Console, handle: &EngineHandle, session: &Session) {
     );
 }
 
-pub fn save_project(session: &Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
+pub fn save_project(session: &mut Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
     let file = absolute(file);
     let base = file.parent().unwrap_or(Path::new("."));
+    // clips made here (recorded, drawn, built-in kick...) have no file yet:
+    // write each next to the project so the project can point at it
+    session.keep_clips(base, tempo)?;
     let text = session.snapshot(mixer, tempo).to_text(base);
     std::fs::write(&file, text).map_err(|e| format!("cannot save {}: {e}", file.display()))
 }
 
+/// What a typed command did.
 pub enum Outcome {
+    /// Handled; print the status line afterwards.
     Status,
+    /// Handled, nothing more to print.
     Done,
+    /// Send this to the engine, then print the status line.
     Send(Command),
     Quit,
 }
 
-fn kick_clip() -> Sequence {
-    Sequence::new(
-        vec![
-            SeqEvent { beat: 0.0, data: [0x90, 38, 120] },
-            SeqEvent { beat: 0.25, data: [0x80, 38, 0] },
-            SeqEvent { beat: 1.0, data: [0x90, 38, 115] },
-            SeqEvent { beat: 1.25, data: [0x80, 38, 0] },
-            SeqEvent { beat: 2.0, data: [0x90, 38, 120] },
-            SeqEvent { beat: 2.25, data: [0x80, 38, 0] },
-            SeqEvent { beat: 3.0, data: [0x90, 38, 115] },
-            SeqEvent { beat: 3.25, data: [0x80, 38, 0] },
-        ],
-        4.0,
-    )
-}
-
+/// Handles one typed line. Everything here runs on the control thread and
+/// reaches the engine only through atomics and the command queue.
 pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
     let con = studio.console.clone();
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -207,9 +216,11 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
         }
         _ => {}
     }
-    let mixer = handle.mixer();
+    let mixer_arc = Arc::clone(handle.mixer());
+    let mixer: &Mixer = &mixer_arc;
     let tempo = handle.status().tempo();
 
+    // `vol 2 -6` or `vol -6`: an optional track, then the rest
     let target = |args: &[&str], with_value: bool| -> Result<(usize, Vec<String>), String> {
         let explicit = if with_value { args.len() >= 2 } else { !args.is_empty() };
         if explicit {
@@ -351,36 +362,49 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
             Outcome::Done
         }
         "add-track" => {
-            let name = args.first().copied().unwrap_or("kick");
-            let kind = args.get(1).copied().unwrap_or(name);
+            // `add-track NAME [CLIP]`: an empty track, or one with a built-in
+            // clip (see `clip`) and the sound that suits it
+            let Some(&name) = args.first() else {
+                say!(con, "usage: add-track NAME [CLIP]  (CLIP: {} or none)", DEMO_CLIPS.join(", "));
+                return Outcome::Done;
+            };
+            let kind = args.get(1).copied().unwrap_or("none");
             let clip = match kind {
-                "kick" => kick_clip(),
-                "bass" | "arp" | "pad" => Sequence::demo_clip(kind).unwrap_or_else(Sequence::empty),
-                _ => Sequence::empty(),
+                "none" => None,
+                k => match Sequence::demo_clip(k) {
+                    Some(c) => Some(c),
+                    None => {
+                        say!(con, "no built-in clip {k:?}: {} or none", DEMO_CLIPS.join(", "));
+                        return Outcome::Done;
+                    }
+                },
             };
-            #[cfg(feature = "builtin-synth")]
-            let (params, inst_name) = {
-                let p = Arc::new(SynthParams::new());
-                if kind == "bass" {
-                    let _ = project::load_preset(&p, "moog-bass");
-                } else if kind == "arp" {
-                    let _ = project::load_preset(&p, "pluck");
-                } else if kind == "pad" {
-                    let _ = project::load_preset(&p, "pad");
+            let mut spec = TrackSpec::new(name, InstrumentSpec::RuneDsp, ClipSpec::None);
+            spec.preset = match kind {
+                "kick" => Some("danger-kick".into()),
+                "bass" | "danger-bass" => Some("moog-bass".into()),
+                "arp" | "danger-lead" => Some("pluck".into()),
+                "pad" => Some("pad".into()),
+                _ => None,
+            };
+            let index = match session.add_track(spec, studio.sample_rate as f64, handle) {
+                Ok(i) => i,
+                Err(e) => {
+                    say!(con, "{e}");
+                    return Outcome::Done;
                 }
-                (Some(p), "RuneDSP")
             };
-            #[cfg(not(feature = "builtin-synth"))]
-            let (params, inst_name) = (None, "test tone");
-
-            let spec = TrackSpec::new(name, InstrumentSpec::RuneDsp, ClipSpec::None);
-            let idx = session.append_track(spec, inst_name, params, clip);
-            mixer.select(idx);
+            if let Some(c) = clip {
+                let len = c.length_beats();
+                session.add_item(index, ItemSpec::at(ClipSpec::Demo(kind.into()), 0.0, len), c);
+            }
+            mixer.select(index);
             let _ = send_song(session, handle);
-            say!(con, "added track {}: {name}", idx + 1);
+            say!(con, "added track {}: {name}", index + 1);
             Outcome::Done
         }
         "clip" => {
+            // `clip NAME`: a built-in clip at the start of the selected track
             let selected = mixer.selected();
             if selected >= session.tracks.len() {
                 say!(con, "no track selected, use `sel 1`");
@@ -388,26 +412,17 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
             }
             let track_name = session.tracks[selected].spec.name.clone();
             match args.first().copied() {
-                Some("kick") => {
-                    let seq = kick_clip();
-                    let item = ItemSpec::at(ClipSpec::None, 0.0, 4.0);
-                    session.clear_range(selected, 0.0, 4.0);
-                    session.add_item(selected, item, seq);
-                    let _ = send_song(session, handle);
-                    say!(con, "{track_name}: added 124 BPM D-minor kick pattern");
-                }
-                Some(demo) => {
-                    let item = ItemSpec::at(ClipSpec::Demo(demo.to_string()), 0.0, 8.0);
-                    session.clear_range(selected, 0.0, 8.0);
-                    if let Some(seq) = Sequence::demo_clip(demo) {
-                        session.add_item(selected, item, seq);
+                Some(name) => match Sequence::demo_clip(name) {
+                    Some(seq) => {
+                        let len = seq.length_beats();
+                        session.clear_range(selected, 0.0, len);
+                        session.add_item(selected, ItemSpec::at(ClipSpec::Demo(name.into()), 0.0, len), seq);
                         let _ = send_song(session, handle);
-                        say!(con, "{track_name}: clip demo:{demo}");
-                    } else {
-                        say!(con, "unknown demo clip {demo:?}");
+                        say!(con, "{track_name}: clip demo:{name}");
                     }
-                }
-                None => say!(con, "usage: clip kick  (or `clip bass` / `clip arp` / `clip pad`)"),
+                    None => say!(con, "no built-in clip {name:?}: {}", DEMO_CLIPS.join(", ")),
+                },
+                None => say!(con, "usage: clip NAME  ({})", DEMO_CLIPS.join(", ")),
             }
             Outcome::Done
         }
@@ -459,21 +474,27 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
     }
 }
 
+/// The control side of recording and export while JACK runs.
 pub struct Studio {
     sample_rate: u32,
+    /// Where takes are saved: the project's folder, or the current one.
     dir: PathBuf,
     take: Option<Take>,
     incoming: Vec<SeqEvent>,
+    /// Where every command writes its answers.
     pub console: Console,
 }
 
+/// A recording in progress.
 struct Take {
     track: usize,
+    /// Song position when it started, in beats.
     start: f64,
     events: Vec<SeqEvent>,
 }
 
 impl Studio {
+    /// `dir` is where takes are saved.
     pub fn new(sample_rate: u32, dir: PathBuf) -> Self {
         Studio {
             sample_rate,
@@ -484,6 +505,8 @@ impl Studio {
         }
     }
 
+    /// Collects what the engine recorded and frees clips it is done with.
+    /// Call often: the engine's queue is finite.
     pub fn poll(&mut self, handle: &mut EngineHandle) {
         self.incoming.clear();
         handle.take_recorded(&mut self.incoming);
@@ -493,6 +516,8 @@ impl Studio {
         handle.free_old_clips();
     }
 
+    /// The track a take is being recorded on, if one is.
+    /// The folder takes are saved in: the project's, or the current one.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -501,26 +526,30 @@ impl Studio {
         self.take.as_ref().map(|t| t.track)
     }
 
+    /// Where the take being recorded started, in beats.
     pub fn recording_start(&self) -> Option<f64> {
         self.take.as_ref().map(|t| t.start)
     }
 }
 
+/// `1/16` as a length in beats (0.25).
 pub fn parse_grid(text: &str) -> Option<f64> {
     let (n, d) = text.split_once('/')?;
     let (n, d) = (n.parse::<f64>().ok()?, d.parse::<f64>().ok()?);
     (n > 0.0 && d > 0.0).then(|| 4.0 * n / d)
 }
 
+/// A free name for a take: `bass-take1.mid`, `bass-take2.mid`, ...
 pub fn take_file(dir: &Path, track: &str) -> PathBuf {
     clip_file(dir, track, "take")
 }
 
+/// A free file name for a track's edited clip: `bass-edit1.mid`, ...
 pub fn edit_file(dir: &Path, track: &str) -> PathBuf {
     clip_file(dir, track, "edit")
 }
 
-fn clip_file(dir: &Path, track: &str, kind: &str) -> PathBuf {
+pub(crate) fn clip_file(dir: &Path, track: &str, kind: &str) -> PathBuf {
     let name: String = track
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
@@ -532,6 +561,9 @@ fn clip_file(dir: &Path, track: &str, kind: &str) -> PathBuf {
         .expect("some name is free")
 }
 
+/// Sends the engine what every changed track plays along the song (every
+/// track when the song's length changed). False if the engine had no room
+/// for all of them; call again later for the rest.
 pub fn send_song(session: &mut Session, handle: &mut EngineHandle) -> bool {
     let song = session.song_beats();
     if song != session.sent_beats {
@@ -549,6 +581,7 @@ pub fn send_song(session: &mut Session, handle: &mut EngineHandle) -> bool {
     true
 }
 
+/// `rec`, `rec stop [1/16]`, `rec cancel`.
 pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
     use std::time::Duration;
     let con = studio.console.clone();
@@ -604,6 +637,7 @@ pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHand
             while handle.send(Command::Record(false)).is_err() {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // let the engine finish the block that may still be recording
             std::thread::sleep(Duration::from_millis(50));
             handle.take_recorded(&mut take.events);
             let end = handle.status().position_beats();
@@ -612,6 +646,8 @@ pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHand
                 say!(con, "nothing was played, the clip stays as it was");
                 return Outcome::Done;
             }
+            // the take starts at the bar recording started in, as it was
+            // heard: the song loops, the song position goes on counting
             let song = session.song_beats();
             let clip = Sequence::from_take(&take.events, take.start, end, 4.0, grid);
             let at = ((take.start / 4.0).floor().max(0.0) * 4.0).rem_euclid(song);
@@ -655,6 +691,9 @@ pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHand
     }
 }
 
+/// `export song.wav`, `export bass.mid 1`, `export song.mp3 loops 4 bits 16`.
+/// The song is exported as it is now, by a second engine on another thread,
+/// so playback goes on.
 pub fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, studio: &Studio) {
     let con = studio.console.clone();
     const USAGE: &str = "usage: export song.wav  (or .flac .mp3 .mid; then optionally a track, \
@@ -697,6 +736,8 @@ pub fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, s
     start_export(&absolute(file), settings, session, handle, studio);
 }
 
+/// Exports the song as it is now to `file` on a thread of its own; what came
+/// of it goes to the console. False if the file name asks for no format.
 pub fn start_export(file: &Path, settings: Settings, session: &Session, handle: &EngineHandle, studio: &Studio) -> bool {
     let con = studio.console.clone();
     if let Err(e) = export::Format::from_path(file) {
@@ -714,6 +755,7 @@ pub fn start_export(file: &Path, settings: Settings, session: &Session, handle: 
     true
 }
 
+/// `reverb`, `reverb decay 3`, `reverb return -2`.
 pub fn reverb_command(con: &Console, mixer: &Mixer, args: &[&str]) {
     let rev = mixer.reverb();
     match args {
@@ -747,6 +789,7 @@ pub fn fx_summary(chain: &FxChainControls) -> String {
     if names.is_empty() { "-".into() } else { names.join(" ") }
 }
 
+/// `fx TRACK [SLOT [PARAM VALUE | bypass | remove] | add KIND]`.
 pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]) {
     const USAGE: &str = "usage: fx 2 | fx 2 add eq | fx 2 1 low_gain 3 | fx 2 1 bypass | fx 2 1 remove";
     let Some((&which, rest)) = args.split_first() else {
@@ -824,10 +867,17 @@ pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]
     }
 }
 
+/// The built-in synth's commands, on the selected track.
 pub fn synth_command(con: &Console, session: &Session, selected: usize, cmd: &str, args: &[&str]) {
     if cmd == "presets" {
         let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|(n, _)| *n).collect();
-        say!(con, "built in: {}  (or a file: preset my.preset)", names.join(", "));
+        say!(con, "built in: {}", names.join(", "));
+        let saved = project::saved_presets(&project::presets_dir());
+        if saved.is_empty() {
+            say!(con, "saved: none yet (save my-bass)");
+        } else {
+            say!(con, "saved: {}", saved.join(", "));
+        }
         return;
     }
     let Some(track) = session.tracks.get(selected) else {
@@ -857,24 +907,24 @@ pub fn synth_command(con: &Console, session: &Session, selected: usize, cmd: &st
             say!(con, "track {name}:");
             print_params(con, Some(params));
         }
-        ("preset", [preset]) => match project::load_preset(params, preset) {
-            Ok(warnings) => {
-                for w in warnings {
-                    say!(con, "preset {preset}: {w}");
+        ("preset", [_, ..]) => {
+            let preset = args.join(" ");
+            match project::load_preset(params, &preset) {
+                Ok(warnings) => {
+                    for w in warnings {
+                        say!(con, "preset {preset}: {w}");
+                    }
+                    say!(con, "{name}: preset {preset}");
                 }
-                say!(con, "{name}: preset {preset}");
-            }
-            Err(e) => say!(con, "{e}"),
-        },
-        ("preset", _) => say!(con, "usage: preset moog-bass"),
-        ("save", [file]) => {
-            let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("preset");
-            match std::fs::write(file, params.to_preset(stem)) {
-                Ok(()) => say!(con, "saved {name}'s sound to {file}"),
-                Err(e) => say!(con, "cannot save {file}: {e}"),
+                Err(e) => say!(con, "{e}"),
             }
         }
-        ("save", _) => say!(con, "usage: save my.preset"),
+        ("preset", _) => say!(con, "usage: preset moog-bass"),
+        ("save", [_, ..]) => match project::save_preset(params, &project::presets_dir(), &args.join(" ")) {
+            Ok(file) => say!(con, "saved {name}'s sound to {}", file.display()),
+            Err(e) => say!(con, "{e}"),
+        },
+        ("save", _) => say!(con, "usage: save my-bass"),
         _ => {}
     }
 }
@@ -910,5 +960,65 @@ pub fn print_lineup(con: &Console, session: &Session) {
             _ => String::new(),
         };
         say!(con, "  {:2} {:14} ({}{sound})", i + 1, t.spec.name, t.instrument_name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grids_and_take_names() {
+        assert_eq!(parse_grid("1/16"), Some(0.25));
+        assert_eq!(parse_grid("1/8"), Some(0.5));
+        assert_eq!(parse_grid("3/16"), Some(0.75));
+        assert_eq!(parse_grid("16"), None);
+        assert_eq!(parse_grid("0/4"), None);
+
+        let dir = std::env::temp_dir().join(format!("mini-daw-takes-{}", std::process::id()));
+        // a folder left by an earlier run with the same process id
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = take_file(&dir, "lead synth");
+        assert_eq!(first.file_name().unwrap(), "lead-synth-take1.mid");
+        std::fs::write(&first, b"").unwrap();
+        assert_eq!(take_file(&dir, "lead synth").file_name().unwrap(), "lead-synth-take2.mid");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "builtin-synth")]
+    #[test]
+    fn commands_reach_the_mixer_and_answer_in_the_console() {
+        use crate::engine::Engine;
+        use crate::project::ProjectSpec;
+        use crate::transport::Transport;
+
+        let spec = ProjectSpec::demo();
+        let (graph, mut session) = project::build(&spec, 48_000.0, 256).unwrap();
+        let (_engine, mut handle) = Engine::new(graph, Transport::new(48_000.0, session.tempo));
+        let mut studio = Studio::new(48_000, std::env::temp_dir());
+        let con = studio.console.clone();
+        let mut run = |line: &str| command(line, &mut session, &mut handle, &mut studio);
+
+        assert!(matches!(run("t 128"), Outcome::Send(Command::SetTempo(t)) if t == 128.0));
+        assert!(matches!(run("p"), Outcome::Send(Command::Play)));
+        assert!(matches!(run("goto 3"), Outcome::Send(Command::Locate(b)) if b == 8.0));
+        assert!(matches!(run("q"), Outcome::Quit));
+        con.drain();
+
+        run("vol 2 -6");
+        run("mute bass");
+        run("fx 1 add eq");
+        run("nonsense");
+        let lines = con.drain();
+        assert!(lines.iter().any(|l| l.contains("-6.0 dB")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("mute on")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("unknown command")), "{lines:?}");
+        assert!(con.drain().is_empty());
+
+        let mixer = handle.mixer();
+        assert_eq!(mixer.tracks()[1].volume_db(), -6.0);
+        assert!(mixer.tracks()[0].is_muted());
+        assert_eq!(mixer.tracks()[0].fx().slots()[0].kind(), Some(FxKind::Eq));
     }
 }

@@ -133,8 +133,8 @@ The synth page shows the selected track's built-in synth as knobs, grouped as
 the sound flows: oscillator, filter, drive, envelope, LFO, chorus, reverb and
 output. Drag a knob up or right to turn it (Shift for fine steps),
 double-click it for its default; hover for the full name and value. On top
-are the tracks to pick from, the built-in presets, a file to open or save a
-preset with, and reset. A track that plays a CLAP plugin says so; its own
+are the tracks to pick from, the presets (the built-in ones, then the ones
+you saved), a box to save the sound under a name, and reset. A track that plays a CLAP plugin says so; its own
 window is not supported yet.
 
 Under the knobs is a keyboard that plays the selected track, like a MIDI
@@ -221,8 +221,8 @@ While it runs on JACK, type a command and press Enter:
 | `export bass.mid bass loops 4` | only one track, four passes; also `bars 8`, `bits 16`, `notail` |
 | `set cutoff 800` | change a synth parameter on the selected track (`set filter_type ladder`) |
 | `params` | the selected track's parameters |
-| `preset pad` / `presets` | load a preset / list the built-in ones |
-| `save my.preset` | save the selected track's sound |
+| `preset pad` / `presets` | load a preset / list the built-in and saved ones |
+| `save my-bass` | save the selected track's sound as a preset |
 | `q` | quit |
 
 A take keeps the notes where you played them in the song: it becomes a clip
@@ -283,8 +283,10 @@ Paths are relative to the project file. `save-project` writes every synth
 parameter that differs from its default, so a saved song sounds the same
 when opened again.
 
-A preset file is plain text, one `parameter = value` per line, and anything
-left out stays at its default:
+A saved preset goes to `~/.config/mini-daw/presets/NAME.preset` (under
+`$XDG_CONFIG_HOME` if that is set), so every project can load it by name;
+a name with a `/` is a file of its own. A preset file is plain text, one
+`parameter = value` per line, and anything left out stays at its default:
 
 ```
 # runedsp preset: my bass

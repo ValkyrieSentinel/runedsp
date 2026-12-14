@@ -22,6 +22,7 @@ pub fn render(engine: &mut Engine, frames: usize, block: usize) -> (Vec<f32>, Ve
     (left, right)
 }
 
+/// Writes a stereo 32-bit float WAV.
 /// Writes a stereo WAV with `bits` (`16`, `24`, or `32` for float).
 pub fn write_wav(
     path: &Path,
