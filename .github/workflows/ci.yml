@@ -29,7 +29,7 @@ jobs:
             os: windows-latest
             features: --no-default-features --features builtin-synth,system-audio,gui,mp3
           - name: macos
-            os: macos-14
+            os: macos-latest
             features: --no-default-features --features builtin-synth,system-audio,gui,mp3
     runs-on: ${{ matrix.os }}
     steps:
