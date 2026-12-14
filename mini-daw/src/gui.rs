@@ -1,10 +1,11 @@
-//! The window: transport on top, then one of four pages, and a command line
+//! The window: transport on top, then one of five pages, and a command line
 //! that takes the same commands as the terminal. The arrange page has each
 //! track's head with its strip, and its clips along a lane under a bar ruler,
 //! to move, copy and stretch; the piano roll edits one clip's notes; the mixer
 //! page has a column per track with its effects, reverb send, fader and meter;
 //! the synth page has the selected track's synth as knobs, with a keyboard
-//! under them. Tab goes from page to page. The file menu opens the dialogs for
+//! under them; the code page takes notes and a sound written as text. Tab
+//! goes from page to page. The file menu opens the dialogs for
 //! opening, saving and exporting.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
@@ -34,6 +35,7 @@ use crate::mixer::{MAX_VOLUME_DB, Strip, gain_to_db};
 use crate::project::Session;
 use crate::sequence::Sequence;
 
+mod code_page;
 mod dialogs;
 mod items;
 mod keyboard;
@@ -66,7 +68,7 @@ pub fn run(parts: Parts) -> Result<Option<PathBuf>, String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(&parts.title)
             .with_app_id("mini-daw")
-            .with_inner_size([1100.0, 460.0])
+            .with_inner_size([1200.0, 520.0])
             .with_min_inner_size([640.0, 260.0]),
         ..Default::default()
     };
@@ -277,6 +279,8 @@ struct App {
     piano: keyboard::Piano,
     /// The open dialog, if any.
     dialog: Option<dialogs::Dialog>,
+    /// The code page's text and what is wrong in it.
+    code: code_page::CodeState,
     /// The project to start again with once the window closes.
     reopen: Arc<Mutex<Option<PathBuf>>>,
 }
@@ -287,6 +291,7 @@ enum Page {
     Roll,
     Mixer,
     Synth,
+    Code,
 }
 
 const LOG_LINES: usize = 300;
@@ -328,6 +333,7 @@ impl App {
             fx_preset_name: String::new(),
             piano: keyboard::Piano::default(),
             dialog: None,
+            code: code_page::CodeState::default(),
             reopen,
         };
         app.presets = app
@@ -518,7 +524,8 @@ impl App {
                 Page::Arrange => self.open_roll_for_selection(),
                 Page::Roll => self.page = Page::Mixer,
                 Page::Mixer => self.page = Page::Synth,
-                Page::Synth => self.page = Page::Arrange,
+                Page::Synth => self.page = Page::Code,
+                Page::Code => self.page = Page::Arrange,
             }
         }
         if pressed(Key::F, none) {
@@ -683,7 +690,7 @@ impl App {
             }
 
             ui.add_space(8.0);
-            let pages = [(Page::Arrange, "arrange"), (Page::Roll, "piano roll"), (Page::Mixer, "mixer"), (Page::Synth, "synth")];
+            let pages = [(Page::Arrange, "arrange"), (Page::Roll, "piano roll"), (Page::Mixer, "mixer"), (Page::Synth, "synth"), (Page::Code, "code")];
             for (page, name) in pages {
                 if toggle_text(ui, name, self.page == page).on_hover_text("Switch pages (Tab)").clicked() {
                     if page == Page::Roll {
@@ -1016,6 +1023,11 @@ impl eframe::App for App {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 8)))
                     .show(ui, |ui| self.synth(ui));
+            }
+            Page::Code => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 8)))
+                    .show(ui, |ui| self.code_page(ui));
             }
         }
 
