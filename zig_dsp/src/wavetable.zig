@@ -7,14 +7,19 @@ pub const IntVec = @Vector(VECTOR_SIZE, i32);
 pub const TABLE_SIZE = 2048;
 pub const TABLE_MASK = TABLE_SIZE - 1;
 pub const NUM_TABLES = 16;
-pub const MIP_LEVELS = 8;
+pub const MIP_LEVELS = 10;
 
 pub const CHORUS_DELAY_SIZE = 2048;
 /// Most detuned copies of the wave one voice plays at once.
 pub const MAX_UNISON = 7;
 
+// Each table holds the harmonics that stay under Nyquist for the highest
+// note it plays. The last two (up to C9 and C10) are for notes above C8,
+// which glide, a pitch LFO, a kick's sweep or unison detune reach: before
+// them a note above C8 read the C8 table with 5 harmonics, and the top ones
+// folded back down (a 8.4 kHz note whistled at 6.1 kHz, 12 dB under it).
 const MIP_FREQS = [MIP_LEVELS]f32{
-    32.70, 65.41, 130.81, 261.63, 523.25, 1046.50, 2093.00, 4186.01,
+    32.70, 65.41, 130.81, 261.63, 523.25, 1046.50, 2093.00, 4186.01, 8372.02, 16744.04,
 };
 
 pub const WavetableOsc = struct {
@@ -167,7 +172,8 @@ pub const WavetableOsc = struct {
             const base_freq = MIP_FREQS[mip_idx];
             const nyquist = self.sample_rate / 2.0;
             const max_harmonics = @as(usize, @intFromFloat(@floor(nyquist / base_freq)));
-            const clamped_harmonics = @min(max_harmonics, 64);
+            // At least the fundamental, even at a low sample rate.
+            const clamped_harmonics = std.math.clamp(max_harmonics, 1, 64);
 
             for (mip_tables, 0..) |*table, t_idx| {
                 const morph_factor = @as(f32, @floatFromInt(t_idx)) / @as(f32, NUM_TABLES - 1);
@@ -446,6 +452,49 @@ test "plays the note at its own pitch, without a buzz at sample_rate / 8" {
     try testing.expect(rising >= 215 and rising <= 225);
     // A sine at 220 Hz moves at most 2*pi*220/48000 ~ 0.03 per sample.
     try testing.expect(max_step < 0.05);
+}
+
+/// Energy that folded back from above Nyquist, against the whole signal, in
+/// dB, for one second of `osc` at `freq` (which fills whole cycles in one
+/// second, so each folded harmonic lands on a frequency of its own).
+fn foldedDb(osc: *WavetableOsc, freq: f32) f64 {
+    const sr = 48000.0;
+    const buf = testing.allocator.alloc(f32, 48000) catch unreachable;
+    defer testing.allocator.free(buf);
+    osc.setFrequency(freq);
+    var i: usize = 0;
+    while (i < buf.len) : (i += VECTOR_SIZE) osc.process_block(buf[i .. i + VECTOR_SIZE]);
+    var total: f64 = 0.0;
+    for (buf) |v| total += @as(f64, v) * v;
+    var alias: f64 = 0.0;
+    var k: f64 = @floor(sr / 2.0 / freq) + 1.0;
+    while (k <= 64.0) : (k += 1.0) {
+        const folded = @abs(k * freq - @round(k * freq / sr) * sr);
+        if (folded < 20.0) continue;
+        var re: f64 = 0.0;
+        var im: f64 = 0.0;
+        const w = 2.0 * std.math.pi * folded / sr;
+        for (buf, 0..) |v, n| {
+            const a = w * @as(f64, @floatFromInt(n));
+            re += v * @cos(a);
+            im += v * @sin(a);
+        }
+        alias += 2.0 * (re * re + im * im) / @as(f64, @floatFromInt(buf.len));
+    }
+    return 10.0 * std.math.log10(@max(alias, 1e-30) / total);
+}
+
+test "notes above C8 do not fold back below Nyquist" {
+    const osc = try testing.allocator.create(WavetableOsc);
+    defer testing.allocator.destroy(osc);
+    osc.initInto(440.0, 48000.0);
+    osc.enableChorus(false);
+    osc.setMorphPosition(15.0); // the brightest wave, a saw
+    // Prime frequencies: no folded harmonic lands on a real one.
+    for ([_]f32{ 2003.0, 5003.0, 8377.0, 12007.0 }) |f| {
+        const d = foldedDb(osc, f);
+        try testing.expect(d < -60.0);
+    }
 }
 
 test "unison copies beat against each other, spread wide and stay level" {
