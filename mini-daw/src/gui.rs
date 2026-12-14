@@ -1,10 +1,11 @@
-//! The window: transport on top, then one of four pages, and a command line
+//! The window: transport on top, then one of five pages, and a command line
 //! that takes the same commands as the terminal. The arrange page has each
 //! track's head with its strip, and its clips along a lane under a bar ruler,
 //! to move, copy and stretch; the piano roll edits one clip's notes; the mixer
 //! page has a column per track with its effects, reverb send, fader and meter;
 //! the synth page has the selected track's synth as knobs, with a keyboard
-//! under them. Tab goes from page to page. The file menu opens the dialogs for
+//! under them; the code page takes notes and a sound written as text. Tab
+//! goes from page to page. The file menu opens the dialogs for
 //! opening, saving and exporting.
 //!
 //! It runs on the main thread in place of the terminal loop and touches the
@@ -34,6 +35,7 @@ use crate::mixer::{MAX_VOLUME_DB, Strip, gain_to_db};
 use crate::project::Session;
 use crate::sequence::Sequence;
 
+mod code_page;
 mod dialogs;
 mod items;
 mod keyboard;
@@ -66,7 +68,7 @@ pub fn run(parts: Parts) -> Result<Option<PathBuf>, String> {
         viewport: egui::ViewportBuilder::default()
             .with_title(&parts.title)
             .with_app_id("mini-daw")
-            .with_inner_size([1100.0, 460.0])
+            .with_inner_size([1200.0, 520.0])
             .with_min_inner_size([640.0, 260.0]),
         ..Default::default()
     };
@@ -239,6 +241,10 @@ struct App {
     studio: Studio,
     quit: Arc<AtomicBool>,
     stop_audio: Option<Box<dyn FnOnce()>>,
+    /// The audio thread's load as the transport bar shows it.
+    health: HealthView,
+    /// A bug was caught in a frame: when, so the window says it once.
+    last_bug: Option<Instant>,
     /// Track meters, then the reverb return, then the master.
     meters: Vec<Meter>,
     last_frame: Instant,
@@ -280,6 +286,8 @@ struct App {
     limiting: f32,
     /// The open dialog, if any.
     dialog: Option<dialogs::Dialog>,
+    /// The code page's text and what is wrong in it.
+    code: code_page::CodeState,
     /// The project to start again with once the window closes.
     reopen: Arc<Mutex<Option<PathBuf>>>,
 }
@@ -290,6 +298,7 @@ enum Page {
     Roll,
     Mixer,
     Synth,
+    Code,
 }
 
 const LOG_LINES: usize = 300;
@@ -309,6 +318,8 @@ impl App {
             stop_audio: Some(p.stop_audio),
             meters,
             last_frame: Instant::now(),
+            health: HealthView::default(),
+            last_bug: None,
             log: VecDeque::new(),
             show_log: false,
             line: String::new(),
@@ -332,6 +343,7 @@ impl App {
             piano: keyboard::Piano::default(),
             limiting: 0.0,
             dialog: None,
+            code: code_page::CodeState::default(),
             reopen,
         };
         app.presets = app
@@ -522,7 +534,8 @@ impl App {
                 Page::Arrange => self.open_roll_for_selection(),
                 Page::Roll => self.page = Page::Mixer,
                 Page::Mixer => self.page = Page::Synth,
-                Page::Synth => self.page = Page::Arrange,
+                Page::Synth => self.page = Page::Code,
+                Page::Code => self.page = Page::Arrange,
             }
         }
         if pressed(Key::F, none) {
@@ -689,7 +702,7 @@ impl App {
             }
 
             ui.add_space(8.0);
-            let pages = [(Page::Arrange, "arrange"), (Page::Roll, "piano roll"), (Page::Mixer, "mixer"), (Page::Synth, "synth")];
+            let pages = [(Page::Arrange, "arrange"), (Page::Roll, "piano roll"), (Page::Mixer, "mixer"), (Page::Synth, "synth"), (Page::Code, "code")];
             for (page, name) in pages {
                 if toggle_text(ui, name, self.page == page).on_hover_text("Switch pages (Tab)").clicked() {
                     if page == Page::Roll {
@@ -711,6 +724,8 @@ impl App {
                 let master = self.handle.mixer().master();
                 fader(ui, master, 90.0, "Master volume, double-click for 0 dB");
                 ui.label(egui::RichText::new("master").color(theme::DIM));
+                ui.add_space(8.0);
+                self.health(ui);
             });
         });
     }
@@ -958,13 +973,84 @@ impl App {
     }
 }
 
+/// What the transport bar shows about the audio thread, read twice a second.
+#[derive(Default)]
+struct HealthView {
+    load: f32,
+    read: Option<Instant>,
+}
+
+impl App {
+    /// The audio thread's health at the right of the transport bar: its
+    /// load, and in colour when something is wrong (not real-time, xruns,
+    /// allocations, a failure). Hover for the whole story.
+    fn health(&mut self, ui: &mut egui::Ui) {
+        let st = self.handle.status().clone();
+        if self.health.read.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            self.health.load = st.take_peak_load();
+            self.health.read = Some(Instant::now());
+        }
+        let xruns = st.xruns();
+        let allocs = crate::rt::audio_allocations();
+        let realtime = st.scheduling().map(|s| s.is_realtime());
+        let (text, color) = if st.audio_failed() {
+            ("audio stopped".to_string(), theme::REC)
+        } else {
+            let mut t = format!("dsp {:.0}%", self.health.load * 100.0);
+            if xruns > 0 {
+                t += &format!("  xrun {xruns}");
+            }
+            if realtime == Some(false) {
+                t += "  not rt";
+            }
+            let bad = xruns > 0 || allocs > 0 || realtime == Some(false) || self.health.load > 0.8;
+            (t, if bad { theme::ACCENT } else { theme::DIM })
+        };
+        let sched = match st.scheduling() {
+            Some(s) if s.is_realtime() => format!("real-time ({} {})", s.policy_name(), s.priority),
+            Some(s) => format!("NOT real-time ({}): start JACK with -R, see the README", s.policy_name()),
+            None => "scheduling not known yet".into(),
+        };
+        let tip = format!(
+            "Audio thread: {sched}\nLoad: {:.0}% now, {:.0}% at most\nXruns: {xruns}\nLate blocks: {}\nAllocations on the audio thread: {allocs}",
+            self.health.load * 100.0,
+            st.max_load() * 100.0,
+            st.late_blocks(),
+        );
+        ui.label(egui::RichText::new(text).monospace().color(color)).on_hover_text(tip);
+    }
+}
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // a bug in one frame must not take the song with it: catch it, keep
+        // the work in the autosave and carry on with the next frame
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui, frame)));
+        if caught.is_err() {
+            let first = self.last_bug.is_none_or(|t| t.elapsed() > Duration::from_secs(60));
+            self.last_bug = Some(Instant::now());
+            if first {
+                self.say(format!("the window hit a bug (details in {})", crate::recovery::crash_log().display()));
+                self.studio.save_for_safety(&self.session, &self.handle);
+                self.drain_console();
+                self.show_log = true;
+            }
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.exit(gl);
+    }
+}
+
+impl App {
+    fn frame(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.studio.poll(&mut self.handle);
+        self.studio.guard(&self.session, &self.handle);
         for t in &self.session.tracks {
             if let Some(inst) = &t.clap
                 && inst.poll_main_thread()
@@ -1023,6 +1109,11 @@ impl eframe::App for App {
                     .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 8)))
                     .show(ui, |ui| self.synth(ui));
             }
+            Page::Code => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 8)))
+                    .show(ui, |ui| self.code_page(ui));
+            }
         }
 
         self.dialogs(&ctx);
@@ -1034,7 +1125,12 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(if busy { 33 } else { 500 }));
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // unsaved changes go to the autosave, offered at the next start
+        self.studio.save_for_safety(&self.session, &self.handle);
+        for line in self.studio.console.drain() {
+            println!("{line}");
+        }
         if !self.handle.shutdown(Duration::from_secs(2)) {
             eprintln!("audio thread did not confirm shutdown in time");
         }

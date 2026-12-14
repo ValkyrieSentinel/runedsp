@@ -9,12 +9,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::{Command, EngineHandle};
+use crate::engine::{Command, EngineHandle, EngineStatus};
 use crate::export::{self, Length, Settings};
 use crate::fx::{self, FxChainControls, FxKind, REVERB_PARAMS};
 use crate::midi_out::{self, MidiPart};
 use crate::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
 use crate::project::{self, ClipSpec, InstrumentSpec, ItemSpec, Session, TrackSpec};
+use crate::recovery::{self, Autosave};
+use crate::rt;
 use crate::sequence::{DEMO_CLIPS, SeqEvent, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, SynthParams};
 
@@ -190,16 +192,66 @@ pub fn print_status(con: &Console, handle: &EngineHandle, session: &Session) {
         session.tracks.len(),
         trim(session.song_beats() / 4.0),
     );
+    if let Some(warning) = health_warning(st) {
+        say!(con, "{warning}");
+    }
 }
 
-pub fn save_project(session: &mut Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
+/// One line on how the audio thread is doing (`rt` command, window).
+pub fn health_text(st: &EngineStatus) -> String {
+    let sched = match st.scheduling() {
+        Some(s) if s.is_realtime() => format!("real-time ({} {})", s.policy_name(), s.priority),
+        Some(s) => format!("NOT real-time ({})", s.policy_name()),
+        None => "scheduling not known yet".into(),
+    };
+    format!(
+        "audio thread: {sched}, load now {:.0}% (most {:.0}%), xruns {}, late blocks {}, allocations {}",
+        st.take_peak_load() * 100.0,
+        st.max_load() * 100.0,
+        st.xruns(),
+        st.late_blocks(),
+        rt::audio_allocations(),
+    )
+}
+
+/// A line worth showing unasked when something is wrong with the audio
+/// thread: not real-time, failed, or allocating.
+pub fn health_warning(st: &EngineStatus) -> Option<String> {
+    if st.audio_failed() {
+        return Some("the audio engine stopped after a bug and plays silence: save the song and start mini-daw again".into());
+    }
+    if let Some(s) = st.scheduling()
+        && !s.is_realtime()
+    {
+        return Some(format!(
+            "the audio thread is not real-time ({}): expect clicks under load. Start JACK with -R and see \"Real-time setup\" in the README",
+            s.policy_name()
+        ));
+    }
+    let allocs = rt::audio_allocations();
+    if allocs > 0 {
+        return Some(format!(
+            "the audio thread allocated memory {allocs} times (a plugin, or a bug): this can click. `rt` shows more"
+        ));
+    }
+    None
+}
+
+/// Saves the song to `file` and returns the text written. The file is
+/// replaced in one step, so a crash while saving leaves the old one whole.
+pub fn save_project_text(session: &mut Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<String, String> {
     let file = absolute(file);
     let base = file.parent().unwrap_or(Path::new("."));
     // clips made here (recorded, drawn, built-in kick...) have no file yet:
     // write each next to the project so the project can point at it
     session.keep_clips(base, tempo)?;
     let text = session.snapshot(mixer, tempo).to_text(base);
-    std::fs::write(&file, text).map_err(|e| format!("cannot save {}: {e}", file.display()))
+    recovery::write_atomic(&file, text.as_bytes()).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+    Ok(text)
+}
+
+pub fn save_project(session: &mut Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
+    save_project_text(session, mixer, tempo, file).map(|_| ())
 }
 
 /// What a typed command did.
@@ -270,6 +322,10 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
         },
         "q" | "quit" => Outcome::Quit,
         "i" | "info" => Outcome::Status,
+        "rt" => {
+            say!(con, "{}", health_text(handle.status()));
+            Outcome::Done
+        }
         "tracks" | "mix" | "mixer" => {
             print_tracks(&con, session, mixer);
             Outcome::Done
@@ -365,8 +421,11 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
         }
         "save-project" => {
             match args {
-                [file] => match save_project(session, mixer, tempo, Path::new(file)) {
-                    Ok(()) => say!(con, "saved {file}"),
+                [file] => match save_project_text(session, mixer, tempo, Path::new(file)) {
+                    Ok(text) => {
+                        studio.autosave.saved(&absolute(file), text);
+                        say!(con, "saved {file}")
+                    }
                     Err(e) => say!(con, "{e}"),
                 },
                 _ => say!(con, "usage: save-project my-song.daw"),
@@ -526,6 +585,10 @@ pub struct Studio {
     incoming: Vec<SeqEvent>,
     /// Where every command writes its answers.
     pub console: Console,
+    /// Saves the song every few minutes (see `guard`).
+    pub autosave: Autosave,
+    /// The audio failure has been handled (saved and said).
+    audio_failure_seen: bool,
 }
 
 /// A recording in progress.
@@ -545,6 +608,41 @@ impl Studio {
             take: None,
             incoming: Vec::with_capacity(4096),
             console: Console::default(),
+            autosave: Autosave::new(None),
+            audio_failure_seen: false,
+        }
+    }
+
+    /// Keeps the work safe; call as often as `poll`. Autosaves when it is
+    /// time, and right away if the audio thread failed.
+    pub fn guard(&mut self, session: &Session, handle: &EngineHandle) {
+        let st = handle.status();
+        let tempo = st.tempo();
+        if st.audio_failed() && !self.audio_failure_seen {
+            self.audio_failure_seen = true;
+            let saved = match self.autosave.save_now(session, handle.mixer(), tempo) {
+                Ok(Some(p)) => format!(" The song is autosaved in {}.", p.display()),
+                Ok(None) => " The song was already saved.".into(),
+                Err(e) => format!(" Autosave failed too: {e}."),
+            };
+            self.console.say(format!(
+                "the audio engine stopped after a bug and plays silence.{saved} Start mini-daw again; details in {}",
+                recovery::crash_log().display()
+            ));
+            return;
+        }
+        if let Some(Err(e)) = self.autosave.tick(session, handle.mixer(), tempo) {
+            self.console.say(e);
+        }
+    }
+
+    /// Saves the song to the autosave now, for when something went wrong on
+    /// the control side or mini-daw is quitting. Says where.
+    pub fn save_for_safety(&mut self, session: &Session, handle: &EngineHandle) {
+        match self.autosave.save_now(session, handle.mixer(), handle.status().tempo()) {
+            Ok(Some(p)) => self.console.say(format!("unsaved changes kept in {}", p.display())),
+            Ok(None) => {}
+            Err(e) => self.console.say(e),
         }
     }
 
@@ -698,7 +796,7 @@ pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHand
             let file = take_file(&studio.dir, &name);
             let beats = clip.length_beats();
             let bytes = midi_out::write_smf(&[MidiPart { name: &name, clip: &clip }], handle.status().tempo(), beats);
-            if let Err(e) = std::fs::write(&file, bytes) {
+            if let Err(e) = recovery::write_atomic(&file, &bytes) {
                 say!(con, "cannot save the take to {}: {e}", file.display());
                 return Outcome::Done;
             }

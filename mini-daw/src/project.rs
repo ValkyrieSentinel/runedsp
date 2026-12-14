@@ -697,7 +697,7 @@ fn saved_preset_name(base: &Path, value: &str) -> bool {
 
 fn resolve(base: &Path, p: &str) -> PathBuf {
     let p = if let Some(rest) = p.strip_prefix("~/") {
-        std::env::var_os("HOME").map_or_else(|| PathBuf::from(p), |h| PathBuf::from(h).join(rest))
+        home_dir().map_or_else(|| PathBuf::from(p), |h| h.join(rest))
     } else {
         PathBuf::from(p)
     };
@@ -842,13 +842,30 @@ pub fn load_preset_from(params: &SynthParams, name: &str, dir: &Path) -> Result<
     Ok(params.load_preset(&text))
 }
 
+/// The user's home folder: `$HOME`, or `%USERPROFILE%` on Windows.
+pub fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Where saved sounds go, so that every project can load them by name:
-/// `~/.config/mini-daw/presets` (or under `$XDG_CONFIG_HOME`).
+/// `~/.config/mini-daw/presets` (or under `$XDG_CONFIG_HOME`; on Windows
+/// under `%APPDATA%`).
 pub fn presets_dir() -> PathBuf {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .or_else(|| home_dir().map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     config.join("mini-daw").join("presets")
 }
@@ -896,17 +913,17 @@ pub fn save_preset(params: &SynthParams, dir: &Path, name: &str) -> Result<PathB
     if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
     }
-    std::fs::write(&file, params.to_preset(&stem)).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+    crate::recovery::write_atomic(&file, params.to_preset(&stem).as_bytes()).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
     Ok(file)
 }
 
 fn is_path(name: &str) -> bool {
-    name.contains('/') || name.starts_with('~')
+    name.contains('/') || name.contains('\\') || name.starts_with('~')
 }
 
 fn expand_home(p: &str) -> PathBuf {
     match p.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").map_or_else(|| PathBuf::from(p), |h| PathBuf::from(h).join(rest)),
+        Some(rest) => home_dir().map_or_else(|| PathBuf::from(p), |h| h.join(rest)),
         None => PathBuf::from(p),
     }
 }
@@ -1106,7 +1123,7 @@ impl Session {
                     tempo,
                     clip.length_beats(),
                 );
-                std::fs::write(&file, bytes).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+                crate::recovery::write_atomic(&file, &bytes).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
                 item.clip = ClipSpec::Midi { path: file.clone(), part: None };
                 written.push(file);
             }

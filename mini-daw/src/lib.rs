@@ -11,7 +11,8 @@
 //! - `clap_host`: loads a CLAP plugin (such as runedsp) and runs it as a node
 //! - `engine`: the audio-thread loop tying these together, controlled through
 //!   a lock-free command queue
-//! - `jack_backend` / `offline`: where the audio goes, JACK or a WAV file
+//! - `jack_backend` / `system_audio` / `offline`: where the audio goes, JACK,
+//!   the system's own output, or a file
 //! - `control`: the typed commands, recording and export, shared by the
 //!   terminal and the window
 //! - `gui` (feature `gui`): the window
@@ -39,8 +40,13 @@ pub mod gui;
 pub mod jack_backend;
 pub mod midi_out;
 pub mod mixer;
+pub mod notation;
 pub mod offline;
 pub mod project;
+pub mod recovery;
+pub mod rt;
 pub mod sequence;
+#[cfg(feature = "system-audio")]
+pub mod system_audio;
 pub mod synth_params;
 pub mod transport;

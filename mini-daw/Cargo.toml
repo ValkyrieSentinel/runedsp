@@ -13,24 +13,30 @@ ctrlc = { version = "3", optional = true }
 eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 hound = "3.5"
 jack = { version = "0.14", optional = true }
+libc = { version = "0.2", optional = true }
 libloading = "0.9"
 midly = "0.5"
 mp3lame-encoder = { version = "0.3", optional = true }
 rtrb = "0.4"
+cpal = { version = "0.18", optional = true }
+midir = { version = "0.11", optional = true }
 
 [features]
 # JACK output. Needs the JACK development files (pkg-config jack) to build.
-# Without it only offline rendering (--render) is available.
+# Without it (and without system-audio) only offline rendering (--render)
+# is available.
 default = ["jack", "builtin-synth"]
-jack = ["dep:jack", "dep:ctrlc"]
+jack = ["dep:jack", "dep:ctrlc", "dep:libc"]
 # RuneDSP built into the DAW. Compiles ../zig_dsp with `zig` (on PATH, or ZIG=...).
 builtin-synth = []
 # MP3 export through LAME (C code, LGPL-3.0, compiled from source; needs a
 # C compiler). Off by default: cargo build --release -p mini-daw --features mp3
 mp3 = ["dep:mp3lame-encoder"]
-# The window (--gui): egui through OpenGL, on X11 or Wayland. Off by default,
-# so the terminal build stays small: cargo build --release -p mini-daw --features gui
-gui = ["jack", "dep:eframe"]
+# The window (--gui): egui through OpenGL (X11 or Wayland on Linux). Off by
+# default, so the terminal build stays small:
+#     cargo build --release -p mini-daw --features gui
+# Needs a sound output: jack (on by default) or system-audio.
+gui = ["dep:eframe"]
 
 [dev-dependencies]
 claxon = "0.4"

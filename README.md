@@ -17,6 +17,15 @@ It also has a small DAW of its own, [mini-daw](mini-daw/README.md), with the syn
 
 ---
 
+## Download
+
+mini-daw with its window and the RuneDSP plugin, built for Linux, Windows and
+macOS: see the [releases page](https://github.com/ValkyrieSentinel/runedsp/releases)
+and [mini-daw/README.md](mini-daw/README.md#download) for how to start it.
+No JACK needed: it plays through the system's own sound output.
+
+---
+
 ## What works right now
 
 - **8-voice polyphony** with voice stealing
@@ -30,7 +39,7 @@ It also has a small DAW of its own, [mini-daw](mini-daw/README.md), with the syn
 - **Sub-oscillator** (-1 or -2 octaves)
 - **Stereo reverb** with damping
 - **Rust ↔ Zig FFI** via nih-plug
-- **mini-daw**: a small DAW with the synth built in, JACK output, effects, projects and export, and a light window (egui): arrange view with clips, piano roll, mixer, synth knobs and an on-screen keyboard
+- **mini-daw**: a small DAW with the synth built in, JACK or system sound output, effects, projects and export, and a light window (egui): arrange view with clips, piano roll, mixer, synth knobs and an on-screen keyboard
 
 ---
 
@@ -62,12 +71,15 @@ cp target/release/librunedsp.so ~/.clap/runedsp.clap
 chmod +x ~/.clap/runedsp.clap
 ```
 
-mini-daw, with its window (needs Zig 0.13 and the JACK dev files; start JACK first):
+mini-daw, with its window (needs Zig 0.14, plus the JACK and ALSA dev files on Linux):
 
 ```bash
-cargo build --release -p mini-daw --features gui
-./target/release/mini-daw --gui --connect
+cargo build --release -p mini-daw --features gui,system-audio
+./target/release/mini-daw
 ```
+
+On Windows and macOS build it without JACK:
+`cargo build --release -p mini-daw --no-default-features --features builtin-synth,system-audio,gui`.
 
 Everything else about it (the terminal commands, the window's pages and keys, export, what it needs on Linux) is in [mini-daw/README.md](mini-daw/README.md).
 
@@ -77,7 +89,7 @@ Everything else about it (the terminal commands, the window's pages and keys, ex
 
 ```text
 Reaper → Rust (nih-plug) → Zig (lib.zig) → Zig (poly.zig) → Zig (engine.zig) → Speakers
-mini-daw (window or terminal) → engine thread (JACK) → Zig engine built in, or a CLAP plugin → Speakers
+mini-daw (window or terminal) → engine thread (JACK or system output) → Zig engine built in, or a CLAP plugin → Speakers
 ```
 
 ---
