@@ -1,0 +1,158 @@
+/*
+ * rt-trace.bt: why does mini-daw click? Watches mini-daw's audio thread
+ * from the kernel with eBPF while you play, and says what got in its way.
+ *
+ * Run it through rt-trace.sh (it fills in the program's path and limits);
+ * see "Finding clicks with eBPF" in mini-daw/README.md.
+ *
+ * For every audio block (between mini_daw_block_begin and
+ * mini_daw_block_end, two empty functions in mini-daw made for this):
+ *   - how long it took, against the time it has (frames / sample rate)
+ *   - how long the thread was off the CPU inside it, and who took the CPU
+ *   - page faults (memory not mapped yet or swapped out)
+ *   - system calls (there should be none; futex means waiting on a lock)
+ * and for every wakeup of the audio thread: how long it waited for a CPU,
+ * and what ran there meanwhile.
+ * A late block is printed as it happens, with its causes. Xruns JACK
+ * reports are printed too. Ctrl-C prints the summary.
+ */
+
+BEGIN
+{
+	printf("tracing mini-daw's audio thread. Play something; Ctrl-C for the summary.\n");
+	printf("late block = over __LATE_PCT__ percent of its time; slow wakeup = over __WAKE_US__ us\n\n");
+}
+
+uprobe:__BIN__:mini_daw_block_begin
+{
+	@audio[tid] = 1;
+	@in[tid] = 1;
+	@start[tid] = nsecs;
+	@budget[tid] = arg1 > 0 ? arg0 * 1000000000 / arg1 : 0;
+	@offcpu[tid] = (uint64)0;
+	@preempt[tid] = 0;
+	@sleeps[tid] = 0;
+	@faults[tid] = 0;
+	@sys[tid] = 0;
+	@futex[tid] = 0;
+	@last_by[tid] = "-";
+}
+
+uprobe:__BIN__:mini_daw_block_end
+/@in[tid]/
+{
+	$dur = (uint64)(nsecs - @start[tid]);
+	$budget = (uint64)@budget[tid];
+	@in[tid] = 0;
+	@blocks = count();
+	@nblocks++;
+	@block_time_us = hist($dur / 1000);
+	if ($dur > @worst_block_ns) {
+		@worst_block_ns = $dur;
+	}
+	if ($budget > 0) {
+		@block_load_pct = lhist($dur * 100 / $budget, 0, 200, 10);
+		if ($dur * 100 > $budget * (uint64)__LATE_PCT__) {
+			@late_blocks = count();
+			printf("%s LATE block: %d us of %d us | off CPU %d us, preempted %d x (last by %s), slept %d x, page faults %d, syscalls %d (futex %d)\n",
+				strftime("%H:%M:%S", nsecs), $dur / 1000, $budget / 1000,
+				@offcpu[tid] / 1000, @preempt[tid], @last_by[tid], @sleeps[tid],
+				@faults[tid], @sys[tid], @futex[tid]);
+			if (@offcpu[tid] == 0 && @faults[tid] == 0 && @sys[tid] == 0) {
+				printf("         nothing got in its way: the block's own work was too heavy here (the sound, a plugin, or the CPU slowed down)\n");
+				@late_from_own_work = count();
+			}
+		}
+	}
+}
+
+/* the audio thread leaves or gets a CPU */
+tracepoint:sched:sched_switch
+{
+	$prev = (uint64)args.prev_pid;
+	$next = (uint64)args.next_pid;
+	if (@audio[$prev]) {
+		@off_at[$prev] = nsecs;
+		if (@in[$prev]) {
+			$st = args.prev_state;
+			/* 0 or a value past the sleep states: still runnable, so
+			   something preempted it; otherwise it went to sleep */
+			if ($st == 0 || $st > 0x7f) {
+				@preempt[$prev]++;
+				@last_by[$prev] = args.next_comm;
+				@preempted_by[args.next_comm] = count();
+			} else {
+				@sleeps[$prev]++;
+				@slept_in_block[$st == 2 ? "waiting on disk/memory (D)" : "waiting (S: lock, I/O)"] = count();
+			}
+		}
+	}
+	if (@audio[$next]) {
+		if (@in[$next] && @off_at[$next]) {
+			@offcpu[$next] += (uint64)(nsecs - @off_at[$next]);
+		}
+		if (@woke[$next]) {
+			$lat = (uint64)(nsecs - @woke[$next]);
+			@wakeup_latency_us = hist($lat / 1000);
+			if ($lat > @worst_wakeup_ns) {
+				@worst_wakeup_ns = $lat;
+			}
+			if ($lat > (uint64)__WAKE_US__ * 1000) {
+				@slow_wakeups = count();
+				@slow_wakeup_cpu_held_by[args.prev_comm] = count();
+				printf("%s slow wakeup: audio thread waited %d us for CPU %d, which was running %s\n",
+					strftime("%H:%M:%S", nsecs), $lat / 1000, cpu, args.prev_comm);
+			}
+			delete(@woke[$next]);
+		}
+	}
+}
+
+tracepoint:sched:sched_wakeup
+/@audio[(uint64)args.pid]/
+{
+	@woke[(uint64)args.pid] = nsecs;
+}
+
+software:page-faults:1
+/@in[tid]/
+{
+	@faults[tid]++;
+	@page_faults_in_blocks = count();
+}
+
+tracepoint:syscalls:sys_enter_*
+/@in[tid]/
+{
+	@sys[tid]++;
+	@syscalls_in_blocks[probe] = count();
+}
+
+tracepoint:syscalls:sys_enter_futex
+/@in[tid]/
+{
+	@futex[tid]++;
+}
+
+uprobe:__BIN__:mini_daw_xrun
+{
+	@xruns = count();
+	printf("%s XRUN reported by JACK (worst block so far %d us, worst wakeup %d us)\n",
+		strftime("%H:%M:%S", nsecs), @worst_block_ns / 1000, @worst_wakeup_ns / 1000);
+}
+
+interval:s:10
+{
+	printf("-- %s  blocks %d, worst block %d us, worst wakeup %d us\n",
+		strftime("%H:%M:%S", nsecs), @nblocks, @worst_block_ns / 1000, @worst_wakeup_ns / 1000);
+}
+
+END
+{
+	clear(@audio); clear(@in); clear(@start); clear(@budget); clear(@offcpu);
+	clear(@preempt); clear(@sleeps); clear(@faults); clear(@sys); clear(@futex);
+	clear(@last_by); clear(@off_at); clear(@woke); clear(@nblocks);
+	printf("\n==== summary (see README: Finding clicks with eBPF) ====\n");
+	printf("worst block %d us, worst wakeup %d us\n", @worst_block_ns / 1000, @worst_wakeup_ns / 1000);
+	clear(@worst_block_ns); clear(@worst_wakeup_ns);
+}

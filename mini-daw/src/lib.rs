@@ -18,7 +18,8 @@
 //! - `gui` (feature `gui`): the window
 //! - `export`: the song (or one track) to WAV, FLAC, MP3 or MIDI
 //! - `midi_out`: clips to a MIDI file
-//! - `notation`: notes and a synth sound written as text (the code page)
+//! - `rt`: checks of the real-time rule (allocation counter, trace points)
+//! - `recovery`: safe saving, autosave and recovery, the crash log
 //!
 //! Real-time rule for everything called from `Engine::process`: no
 //! allocation, no locks, no I/O. Buffers are sized up front.
@@ -41,6 +42,8 @@ pub mod mixer;
 pub mod notation;
 pub mod offline;
 pub mod project;
+pub mod recovery;
+pub mod rt;
 pub mod sequence;
 #[cfg(feature = "system-audio")]
 pub mod system_audio;
