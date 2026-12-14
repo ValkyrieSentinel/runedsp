@@ -52,5 +52,18 @@ unsafe extern "C" {
     pub fn runedsp_set_reverb_mix(handle: *mut c_void, mix: f32);
     pub fn runedsp_set_reverb_feedback(handle: *mut c_void, fb: f32);
     pub fn runedsp_set_reverb_damp(handle: *mut c_void, damp: f32);
+    pub fn runedsp_set_lfo_shape(handle: *mut c_void, shape: u8);
+    pub fn runedsp_set_lfo_sync(handle: *mut c_void, choice: u8);
+    pub fn runedsp_set_lfo_fade(handle: *mut c_void, seconds: f32);
+    pub fn runedsp_set_lfo_to_cutoff(handle: *mut c_void, octaves: f32);
+    pub fn runedsp_set_lfo_to_pitch(handle: *mut c_void, semitones: f32);
+    pub fn runedsp_set_lfo_to_morph(handle: *mut c_void, steps: f32);
+    pub fn runedsp_set_unison(handle: *mut c_void, count: u8);
+    pub fn runedsp_set_unison_detune(handle: *mut c_void, cents: f32);
+    pub fn runedsp_set_unison_spread(handle: *mut c_void, spread: f32);
+    pub fn runedsp_set_voice_mode(handle: *mut c_void, mode: u8);
+    pub fn runedsp_set_glide(handle: *mut c_void, seconds: f32);
+    pub fn runedsp_set_noise(handle: *mut c_void, level: f32);
+    pub fn runedsp_set_clock(handle: *mut c_void, bpm: f64, beat: f64);
     pub fn runedsp_process(handle: *mut c_void, output_ptr: *mut f32, num_floats: usize);
 }

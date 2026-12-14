@@ -279,6 +279,60 @@ export fn runedsp_set_reverb_damp(handle: ?*anyopaque, damp: f32) void {
     if (handle) |ptr| @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr))).setReverbDamp(damp);
 }
 
+fn synthOf(handle: ?*anyopaque) ?*poly.PolyEngine {
+    const ptr = handle orelse return null;
+    return @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
+}
+
+/// How many detuned copies of the wave each voice plays (1..7).
+export fn runedsp_set_unison(handle: ?*anyopaque, count: u8) void {
+    if (synthOf(handle)) |s| s.setUnison(count);
+}
+/// Cents either way for the outermost unison copies (0..100).
+export fn runedsp_set_unison_detune(handle: ?*anyopaque, cents: f32) void {
+    if (synthOf(handle)) |s| s.setUnisonDetune(cents);
+}
+/// Stereo width of the unison copies (0..1).
+export fn runedsp_set_unison_spread(handle: ?*anyopaque, spread: f32) void {
+    if (synthOf(handle)) |s| s.setUnisonSpread(spread);
+}
+/// 0 poly, 1 mono, 2 legato.
+export fn runedsp_set_voice_mode(handle: ?*anyopaque, mode: u8) void {
+    if (synthOf(handle)) |s| s.setVoiceMode(mode);
+}
+/// Glide time in seconds (0 = off).
+export fn runedsp_set_glide(handle: ?*anyopaque, seconds: f32) void {
+    if (synthOf(handle)) |s| s.setGlide(seconds);
+}
+/// 0 sine, 1 triangle, 2 square, 3 saw, 4 random.
+export fn runedsp_set_lfo_shape(handle: ?*anyopaque, shape: u8) void {
+    if (synthOf(handle)) |s| s.setLfoShape(shape);
+}
+/// 0 free, then 1/16, 1/8, 1/4, 1/2, 1 bar, 2 bars, 4 bars.
+export fn runedsp_set_lfo_sync(handle: ?*anyopaque, choice: u8) void {
+    if (synthOf(handle)) |s| s.setLfoSync(choice);
+}
+export fn runedsp_set_lfo_fade(handle: ?*anyopaque, seconds: f32) void {
+    if (synthOf(handle)) |s| s.setLfoFade(seconds);
+}
+export fn runedsp_set_lfo_to_cutoff(handle: ?*anyopaque, octaves: f32) void {
+    if (synthOf(handle)) |s| s.setLfoToCutoff(octaves);
+}
+export fn runedsp_set_lfo_to_pitch(handle: ?*anyopaque, semitones: f32) void {
+    if (synthOf(handle)) |s| s.setLfoToPitch(semitones);
+}
+export fn runedsp_set_lfo_to_morph(handle: ?*anyopaque, steps: f32) void {
+    if (synthOf(handle)) |s| s.setLfoToMorph(steps);
+}
+export fn runedsp_set_noise(handle: ?*anyopaque, level: f32) void {
+    if (synthOf(handle)) |s| s.setNoise(level);
+}
+/// Tempo in BPM and the song position in beats at the start of the next
+/// vector; a negative position means the song is stopped.
+export fn runedsp_set_clock(handle: ?*anyopaque, bpm: f64, beat: f64) void {
+    if (synthOf(handle)) |s| s.setClock(bpm, beat);
+}
+
 export fn runedsp_process(handle: ?*anyopaque, output_ptr: [*c]f32, num_floats: usize) void {
     if (handle) |ptr| {
         const synth = @as(*poly.PolyEngine, @ptrCast(@alignCast(ptr)));
