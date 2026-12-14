@@ -991,6 +991,26 @@ mod tests {
     }
 
     #[test]
+    fn every_built_in_sound_reads_back_from_its_code() {
+        // choices with spaces, like `lfo_sync = 2 beats`, survive the trip
+        let dir = std::env::temp_dir();
+        for (name, text) in crate::synth_params::BUILTIN_PRESETS {
+            let a = SynthParams::new();
+            a.load_preset(text);
+            let b = SynthParams::new();
+            apply_sound(&ok(&sound_code(&a)), &b, &dir).unwrap();
+            for (i, p) in PARAMS.iter().enumerate() {
+                assert_eq!(a.get(i), b.get(i), "{name}: {}", p.id);
+            }
+        }
+        let a = SynthParams::new();
+        a.set_text("lfo_sync", "2 beats").unwrap();
+        let b = SynthParams::new();
+        apply_sound(&ok(&sound_code(&a)), &b, &dir).unwrap();
+        assert_eq!(b.get_by_id("lfo_sync"), Some(4.0));
+    }
+
+    #[test]
     fn sound_from_code_and_saved() {
         let dir = std::env::temp_dir().join(format!("mini-daw-notation-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -131,7 +131,8 @@ cargo build --release -p runedsp
 ```
 
 Options: `--preset NAME|FILE` gives every track that sound (`init`,
-`moog-bass`, `pluck`, `pad`, or a file saved with `save`), `--list-params`
+`moog-bass`, `pluck`, `pad`, `danger-kick`, `supersaw-lead`, `glide-bass`,
+`wobble-bass`, `dark-pad`, `vibrato-lead`, or a file saved with `save`), `--list-params`
 lists every synth parameter, `--tempo 128` sets the tempo, `--no-sequence`
 gives one empty track to play live, `--test-tone` uses a plain sine.
 For export: `--loops N` (passes of the song, default 1), `--bars N`,
@@ -387,6 +388,22 @@ cutoff = 600
 filter_type = ladder
 ladder_resonance = 2.2
 ```
+
+### Voice and LFO
+
+On the synth page, **voice** has `mode` (Poly, Mono, Legato), `glide`
+(seconds to slide from the last note), and `unison` (1 to 7 detuned copies
+of the oscillator per note) with its `detune` in cents and stereo `width`.
+In Legato a key played while another is held only moves the pitch, so
+overlapping notes slide; in Mono every key starts a new attack. Letting go
+of the top key goes back to the one still held. `noise` adds white noise
+before the filter.
+
+The **lfo** goes to the filter (`> cutoff`, in octaves), the pitch
+(`> pitch`, in semitones, for vibrato) and the wavetable (`> morph`), with a
+`shape` (sine, triangle, square, saw, random) and a `fade in` from each
+note. `sync` locks it to the song: one cycle per 16th, 8th, beat, 2 beats,
+bar, 2 bars or 4 bars, in time with the playhead; `Free` uses `rate`.
 
 ### Effects
 

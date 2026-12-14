@@ -24,6 +24,51 @@ pub enum FilterType {
     Ladder,
 }
 
+#[derive(Enum, Debug, Clone, Copy, PartialEq)]
+pub enum VoiceMode {
+    #[name = "Poly"]
+    Poly,
+    #[name = "Mono"]
+    Mono,
+    #[name = "Legato"]
+    Legato,
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq)]
+pub enum LfoShape {
+    #[name = "Sine"]
+    Sine,
+    #[name = "Triangle"]
+    Triangle,
+    #[name = "Square"]
+    Square,
+    #[name = "Saw"]
+    Saw,
+    #[name = "Random"]
+    Random,
+}
+
+/// Same order as `LFO_SYNC_BEATS` in zig_dsp/src/poly.zig.
+#[derive(Enum, Debug, Clone, Copy, PartialEq)]
+pub enum LfoSync {
+    #[name = "Free"]
+    Free,
+    #[name = "16th"]
+    Sixteenth,
+    #[name = "8th"]
+    Eighth,
+    #[name = "Beat"]
+    Beat,
+    #[name = "2 beats"]
+    TwoBeats,
+    #[name = "Bar"]
+    Bar,
+    #[name = "2 bars"]
+    TwoBars,
+    #[name = "4 bars"]
+    FourBars,
+}
+
 unsafe extern "C" {
     fn runedsp_init(sample_rate: f32) -> *mut c_void;
     fn runedsp_free(handle: *mut c_void);
@@ -76,6 +121,20 @@ unsafe extern "C" {
     fn runedsp_set_reverb_mix(handle: *mut c_void, mix: f32);
     fn runedsp_set_reverb_feedback(handle: *mut c_void, fb: f32);
     fn runedsp_set_reverb_damp(handle: *mut c_void, damp: f32);
+
+    fn runedsp_set_lfo_shape(handle: *mut c_void, shape: u8);
+    fn runedsp_set_lfo_sync(handle: *mut c_void, choice: u8);
+    fn runedsp_set_lfo_fade(handle: *mut c_void, seconds: f32);
+    fn runedsp_set_lfo_to_cutoff(handle: *mut c_void, octaves: f32);
+    fn runedsp_set_lfo_to_pitch(handle: *mut c_void, semitones: f32);
+    fn runedsp_set_lfo_to_morph(handle: *mut c_void, steps: f32);
+    fn runedsp_set_unison(handle: *mut c_void, count: u8);
+    fn runedsp_set_unison_detune(handle: *mut c_void, cents: f32);
+    fn runedsp_set_unison_spread(handle: *mut c_void, spread: f32);
+    fn runedsp_set_voice_mode(handle: *mut c_void, mode: u8);
+    fn runedsp_set_glide(handle: *mut c_void, seconds: f32);
+    fn runedsp_set_noise(handle: *mut c_void, level: f32);
+    fn runedsp_set_clock(handle: *mut c_void, bpm: f64, beat: f64);
 }
 
 fn log_rust(msg: &str) {
@@ -130,6 +189,12 @@ struct RuneParams {
     #[id = "shaper_asym"] pub shaper_asym: FloatParam,
     #[id = "morph"] pub morph: FloatParam,
     #[id = "lfo_rate"] pub lfo_rate: FloatParam,
+    #[id = "lfo_shape"] pub lfo_shape: EnumParam<LfoShape>,
+    #[id = "lfo_sync"] pub lfo_sync: EnumParam<LfoSync>,
+    #[id = "lfo_fade"] pub lfo_fade: FloatParam,
+    #[id = "lfo_to_cutoff"] pub lfo_to_cutoff: FloatParam,
+    #[id = "lfo_to_pitch"] pub lfo_to_pitch: FloatParam,
+    #[id = "lfo_to_morph"] pub lfo_to_morph: FloatParam,
     #[id = "master_saturation"] pub master_saturation: FloatParam,
     
     #[id = "env_attack"] pub env_attack: FloatParam,
@@ -156,6 +221,13 @@ struct RuneParams {
     #[id = "chorus_mix"] pub chorus_mix: FloatParam,
     #[id = "chorus_filter"] pub chorus_filter: FloatParam,
     
+    #[id = "unison"] pub unison: IntParam,
+    #[id = "unison_detune"] pub unison_detune: FloatParam,
+    #[id = "unison_spread"] pub unison_spread: FloatParam,
+    #[id = "voice_mode"] pub voice_mode: EnumParam<VoiceMode>,
+    #[id = "glide"] pub glide: FloatParam,
+    #[id = "noise"] pub noise: FloatParam,
+
     #[id = "sub_level"] pub sub_level: FloatParam,
     #[id = "sub_octave"] pub sub_octave: IntParam,
     #[id = "sub_waveform"] pub sub_waveform: IntParam,
@@ -181,6 +253,12 @@ impl Default for RuneParams {
             shaper_asym: FloatParam::new("Shaper Asymmetry", 0.15, FloatRange::Linear { min: -0.5, max: 0.5 }),
             morph: FloatParam::new("Wavetable Morph", 0.0, FloatRange::Linear { min: 0.0, max: 15.0 }),
             lfo_rate: FloatParam::new("LFO Rate", 1.0, FloatRange::Skewed { min: 0.05, max: 20.0, factor: 0.4 }).with_unit(" Hz"),
+            lfo_shape: EnumParam::new("LFO Shape", LfoShape::Sine),
+            lfo_sync: EnumParam::new("LFO Sync", LfoSync::Free),
+            lfo_fade: FloatParam::new("LFO Fade In", 0.0, FloatRange::Skewed { min: 0.0, max: 5.0, factor: 0.4 }).with_unit(" s"),
+            lfo_to_cutoff: FloatParam::new("LFO → Cutoff", 0.0, FloatRange::Linear { min: -4.0, max: 4.0 }).with_unit(" oct"),
+            lfo_to_pitch: FloatParam::new("LFO → Pitch", 0.0, FloatRange::Linear { min: -12.0, max: 12.0 }).with_unit(" st"),
+            lfo_to_morph: FloatParam::new("LFO → Morph", 0.0, FloatRange::Linear { min: -15.0, max: 15.0 }),
             master_saturation: FloatParam::new("Master Dirt", 1.0, FloatRange::Linear { min: 1.0, max: 4.0 }),
             
             env_attack: FloatParam::new("Env Attack", 0.01, FloatRange::Skewed { min: 0.001, max: 5.0, factor: 0.3 }).with_unit(" s"),
@@ -207,6 +285,13 @@ impl Default for RuneParams {
             chorus_mix: FloatParam::new("Chorus Mix", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 }),
             chorus_filter: FloatParam::new("Chorus Filter", 3000.0, FloatRange::Skewed { min: 500.0, max: 8000.0, factor: 0.3 }).with_unit(" Hz"),
             
+            unison: IntParam::new("Unison Voices", 1, IntRange::Linear { min: 1, max: 7 }),
+            unison_detune: FloatParam::new("Unison Detune", 25.0, FloatRange::Linear { min: 0.0, max: 100.0 }).with_unit(" ct"),
+            unison_spread: FloatParam::new("Unison Width", 0.8, FloatRange::Linear { min: 0.0, max: 1.0 }),
+            voice_mode: EnumParam::new("Voice Mode", VoiceMode::Poly),
+            glide: FloatParam::new("Glide", 0.0, FloatRange::Skewed { min: 0.0, max: 2.0, factor: 0.4 }).with_unit(" s"),
+            noise: FloatParam::new("Noise", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
+
             sub_level: FloatParam::new("Sub Level", 0.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
             sub_octave: IntParam::new("Sub Octave", 1, IntRange::Linear { min: 1, max: 2 }),
             sub_waveform: IntParam::new("Sub Wave", 0, IntRange::Linear { min: 0, max: 2 }),
@@ -346,7 +431,26 @@ impl Plugin for RuneDsp {
             runedsp_set_reverb_mix(handle, p.reverb_mix.value());
             runedsp_set_reverb_feedback(handle, p.reverb_feedback.value());
             runedsp_set_reverb_damp(handle, p.reverb_damp.value());
+
+            runedsp_set_lfo_shape(handle, p.lfo_shape.value() as u8);
+            runedsp_set_lfo_sync(handle, p.lfo_sync.value() as u8);
+            runedsp_set_lfo_fade(handle, p.lfo_fade.value());
+            runedsp_set_lfo_to_cutoff(handle, p.lfo_to_cutoff.value());
+            runedsp_set_lfo_to_pitch(handle, p.lfo_to_pitch.value());
+            runedsp_set_lfo_to_morph(handle, p.lfo_to_morph.value());
+            runedsp_set_unison(handle, p.unison.value() as u8);
+            runedsp_set_unison_detune(handle, p.unison_detune.value());
+            runedsp_set_unison_spread(handle, p.unison_spread.value());
+            runedsp_set_voice_mode(handle, p.voice_mode.value() as u8);
+            runedsp_set_glide(handle, p.glide.value());
+            runedsp_set_noise(handle, p.noise.value());
         }
+
+        // The host's tempo and song position, for an LFO synced to the beat.
+        let transport = context.transport();
+        let tempo = transport.tempo.unwrap_or(120.0);
+        let song_beat = if transport.playing { transport.pos_beats() } else { None };
+        let beats_per_frame = tempo / 60.0 / self.sample_rate as f64;
 
         let num_frames = buffer.samples();
         let out_channels = buffer.as_slice();
@@ -363,7 +467,9 @@ impl Plugin for RuneDsp {
                     handle_note(handle, event);
                     next_event = context.next_event();
                 }
+                let beat = song_beat.map_or(-1.0, |b| b + i as f64 * beats_per_frame);
                 unsafe {
+                    runedsp_set_clock(handle, tempo, beat);
                     runedsp_process(handle, self.vector.as_mut_ptr(), VECTOR * 2);
                 }
                 self.vector_pos = 0;

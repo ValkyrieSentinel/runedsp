@@ -10,6 +10,8 @@ pub const NUM_TABLES = 16;
 pub const MIP_LEVELS = 8;
 
 pub const CHORUS_DELAY_SIZE = 2048;
+/// Most detuned copies of the wave one voice plays at once.
+pub const MAX_UNISON = 7;
 
 const MIP_FREQS = [MIP_LEVELS]f32{
     32.70, 65.41, 130.81, 261.63, 523.25, 1046.50, 2093.00, 4186.01,
@@ -35,6 +37,18 @@ pub const WavetableOsc = struct {
     chorus_delay_write_pos: [4]usize,
     chorus_feedback_filter_state: [4]f32,
 
+    // Unison: several copies of the wave, each detuned and panned. With one
+    // copy the oscillator runs exactly as before, from `phase`, in mono.
+    base_freq: f32,
+    unison: usize,
+    detune_cents: f32,
+    spread: f32,
+    uni_phase: [MAX_UNISON]f32,
+    uni_ratio: [MAX_UNISON]f32,
+    uni_gain_l: [MAX_UNISON]f32,
+    uni_gain_r: [MAX_UNISON]f32,
+    uni_rng: u32,
+
     pub fn initInto(self: *WavetableOsc, base_freq: f32, sample_rate: f32) void {
         self.sample_rate = sample_rate;
         self.phase = @splat(0.0);
@@ -58,8 +72,90 @@ pub const WavetableOsc = struct {
             @memset(buf, 0.0);
         }
 
+        self.base_freq = base_freq;
+        self.unison = 1;
+        self.detune_cents = 25.0;
+        self.spread = 0.8;
+        self.uni_phase = [_]f32{0.0} ** MAX_UNISON;
+        self.uni_ratio = [_]f32{1.0} ** MAX_UNISON;
+        self.uni_gain_l = [_]f32{1.0} ** MAX_UNISON;
+        self.uni_gain_r = [_]f32{1.0} ** MAX_UNISON;
+        self.uni_rng = 0x6C07_8965;
+        self.updateUnison();
+
         self.buildWavetables();
         self.setFrequency(base_freq);
+    }
+
+    /// How many copies of the wave play (1..7).
+    pub fn setUnison(self: *WavetableOsc, count: usize) void {
+        const n = std.math.clamp(count, 1, MAX_UNISON);
+        if (n == self.unison) return;
+        // New copies join where the first one is, so the wave doesn't jump.
+        for (self.unison..n) |k| self.uni_phase[k] = self.uni_phase[0];
+        if (self.unison == 1) {
+            for (0..n) |k| self.uni_phase[k] = self.phase[0];
+        }
+        self.unison = n;
+        self.updateUnison();
+        self.setFrequency(self.base_freq);
+    }
+
+    /// How far apart the outermost copies are, in cents either way (0..100).
+    pub fn setDetune(self: *WavetableOsc, cents: f32) void {
+        if (!std.math.isFinite(cents)) return;
+        self.detune_cents = std.math.clamp(cents, 0.0, 100.0);
+        self.updateUnison();
+        self.setFrequency(self.base_freq);
+    }
+
+    /// How far the copies are spread across the stereo field (0..1).
+    pub fn setSpread(self: *WavetableOsc, spread: f32) void {
+        if (!std.math.isFinite(spread)) return;
+        self.spread = std.math.clamp(spread, 0.0, 1.0);
+        self.updateUnison();
+    }
+
+    /// Starts each copy at its own random point in the wave, so a chord of
+    /// unison notes doesn't start with every copy in step (a loud, hollow
+    /// flam). Only for a voice that starts from silence.
+    pub fn scatterPhases(self: *WavetableOsc) void {
+        if (self.unison == 1) return;
+        for (0..self.unison) |k| {
+            self.uni_rng ^= self.uni_rng << 13;
+            self.uni_rng ^= self.uni_rng >> 17;
+            self.uni_rng ^= self.uni_rng << 5;
+            self.uni_phase[k] = @as(f32, @floatFromInt(self.uni_rng >> 8)) / 16777216.0;
+        }
+    }
+
+    /// Restarts every copy at the start of the wave (a kick's attack).
+    pub fn restartPhases(self: *WavetableOsc) void {
+        self.phase = @splat(0.0);
+        self.uni_phase = [_]f32{0.0} ** MAX_UNISON;
+    }
+
+    pub fn isStereo(self: *const WavetableOsc) bool {
+        return self.unison > 1;
+    }
+
+    fn updateUnison(self: *WavetableOsc) void {
+        const n = self.unison;
+        // Equal power for copies that don't line up: the sum keeps about the
+        // level of one copy.
+        const level = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
+        for (0..n) |k| {
+            // Spread evenly from -1 to 1; with an odd count one copy stays
+            // in tune in the middle.
+            const x: f32 = if (n == 1) 0.0 else -1.0 + 2.0 * @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(n - 1));
+            self.uni_ratio[k] = std.math.exp2(x * self.detune_cents / 1200.0);
+            // Alternate sides so the copies that beat against each other sit
+            // on both sides, not low ones left and high ones right.
+            const side: f32 = if (k % 2 == 0) 1.0 else -1.0;
+            const pan = std.math.clamp(x * side * self.spread, -1.0, 1.0);
+            self.uni_gain_l[k] = level * @min(1.0, 1.0 - pan);
+            self.uni_gain_r[k] = level * @min(1.0, 1.0 + pan);
+        }
     }
 
     fn buildWavetables(self: *WavetableOsc) void {
@@ -108,7 +204,11 @@ pub const WavetableOsc = struct {
     }
 
     pub fn setFrequency(self: *WavetableOsc, base_freq: f32) void {
-        self.current_mip = getMipLevel(base_freq);
+        self.base_freq = base_freq;
+        // The highest copy picks the table, so it never folds back above
+        // Nyquist.
+        const top = if (self.unison > 1) std.math.exp2(self.detune_cents / 1200.0) else 1.0;
+        self.current_mip = getMipLevel(base_freq * top);
 
         // Every lane holds the same per-sample step: the lanes are 8
         // consecutive samples of one oscillator, not 8 detuned copies.
@@ -226,7 +326,12 @@ pub const WavetableOsc = struct {
 
     fn processChorusSample(self: *WavetableOsc, input: f32) f32 {
         if (!self.chorus_enabled) return input;
+        const wet = self.chorusWet(input);
+        return input * (1.0 - self.chorus_mix) + wet * self.chorus_mix;
+    }
 
+    /// The chorus's delayed copies of `input`, without the dry signal.
+    fn chorusWet(self: *WavetableOsc, input: f32) f32 {
         var wet_sum: f32 = 0.0;
         const base_delay: f32 = 0.015 * self.sample_rate;
         const depth_samples: f32 = self.chorus_depth * self.sample_rate;
@@ -248,8 +353,7 @@ pub const WavetableOsc = struct {
             self.chorus_delay_write_pos[voice] = (self.chorus_delay_write_pos[voice] + 1) % CHORUS_DELAY_SIZE;
         }
 
-        const wet = wet_sum / 4.0;
-        return input * (1.0 - self.chorus_mix) + wet * self.chorus_mix;
+        return wet_sum / 4.0;
     }
 
     pub fn process_block(self: *WavetableOsc, out_buffer: []f32) void {
@@ -272,6 +376,41 @@ pub const WavetableOsc = struct {
         inline for (0..VECTOR_SIZE) |i| {
             out_buffer[i] = samples_arr[i];
         }
+    }
+
+    /// One vector in stereo. With one copy it is `process_block` copied to
+    /// both sides; with more, each copy is read at its own pitch and panned,
+    /// and the chorus runs on the middle and adds to both sides.
+    pub fn process_block_stereo(self: *WavetableOsc, out_l: []f32, out_r: []f32) void {
+        if (self.unison == 1) {
+            self.process_block(out_l);
+            @memcpy(out_r[0..VECTOR_SIZE], out_l[0..VECTOR_SIZE]);
+            return;
+        }
+        const step = self.phase_step[0];
+        const n = self.unison;
+        const mix = if (self.chorus_enabled) self.chorus_mix else 0.0;
+        for (0..VECTOR_SIZE) |i| {
+            var l: f32 = 0.0;
+            var r: f32 = 0.0;
+            for (0..n) |k| {
+                const s = self.readWavetable(self.current_mip, self.morph_pos, self.uni_phase[k]);
+                l += s * self.uni_gain_l[k];
+                r += s * self.uni_gain_r[k];
+                var p = self.uni_phase[k] + step * self.uni_ratio[k];
+                p -= @floor(p);
+                self.uni_phase[k] = p;
+            }
+            if (self.chorus_enabled) {
+                const wet = self.chorusWet(0.5 * (l + r));
+                l = l * (1.0 - mix) + wet * mix;
+                r = r * (1.0 - mix) + wet * mix;
+            }
+            out_l[i] = l;
+            out_r[i] = r;
+        }
+        // The in-tune copy drives the sub oscillator's sense of phase.
+        self.phase = @splat(self.uni_phase[n / 2]);
     }
 };
 
@@ -303,4 +442,53 @@ test "plays the note at its own pitch, without a buzz at sample_rate / 8" {
     try testing.expect(rising >= 215 and rising <= 225);
     // A sine at 220 Hz moves at most 2*pi*220/48000 ~ 0.03 per sample.
     try testing.expect(max_step < 0.05);
+}
+
+test "unison copies beat against each other, spread wide and stay level" {
+    const sr: f32 = 48000.0;
+    const osc = try testing.allocator.create(WavetableOsc);
+    defer testing.allocator.destroy(osc);
+    osc.initInto(110.0, sr);
+    osc.enableChorus(false);
+    osc.setMorphPosition(15.0);
+
+    var l: [VECTOR_SIZE]f32 = undefined;
+    var r: [VECTOR_SIZE]f32 = undefined;
+    const Stats = struct { mono: f64, side: f64, diff: f64 };
+    const measure = struct {
+        fn run(o: *WavetableOsc, lb: *[VECTOR_SIZE]f32, rb: *[VECTOR_SIZE]f32) Stats {
+            var mono: f64 = 0;
+            var side: f64 = 0;
+            var diff: f64 = 0;
+            for (0..6000) |_| {
+                o.process_block_stereo(lb, rb);
+                for (0..VECTOR_SIZE) |i| {
+                    const m = 0.5 * (lb[i] + rb[i]);
+                    const sd = 0.5 * (lb[i] - rb[i]);
+                    mono += m * m;
+                    side += sd * sd;
+                    diff += (lb[i] - rb[i]) * (lb[i] - rb[i]);
+                }
+            }
+            return .{ .mono = mono, .side = side, .diff = diff };
+        }
+    }.run;
+
+    const one = measure(osc, &l, &r);
+    try testing.expectEqual(@as(f64, 0.0), one.diff); // one copy: mono
+
+    osc.setUnison(7);
+    osc.setDetune(30.0);
+    osc.setSpread(1.0);
+    osc.scatterPhases();
+    const seven = measure(osc, &l, &r);
+    // wide: a good part of the energy is in the sides
+    try testing.expect(seven.side > 0.2 * seven.mono);
+    // about as loud as one copy (within 4 dB)
+    const ratio = (seven.mono + seven.side) / one.mono;
+    try testing.expect(ratio > 0.4 and ratio < 2.5);
+
+    osc.setSpread(0.0);
+    const narrow = measure(osc, &l, &r);
+    try testing.expect(narrow.side < 1e-6 * narrow.mono);
 }

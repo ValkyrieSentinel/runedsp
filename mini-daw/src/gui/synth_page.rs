@@ -11,7 +11,8 @@ use crate::synth_params::{AbBank, AbSlot, BUILTIN_PRESETS, PARAMS, ParamKind, Pa
 
 /// The knobs, in sections. Every parameter of the synth is in exactly one.
 const SECTIONS: &[(&str, &[&str])] = &[
-    ("oscillator", &["morph", "sub_level", "sub_octave", "sub_waveform"]),
+    ("oscillator", &["morph", "sub_level", "sub_octave", "sub_waveform", "noise"]),
+    ("voice", &["voice_mode", "glide", "unison", "unison_detune", "unison_spread"]),
     ("kick", &["kick_punch_hz", "kick_punch_ms", "kick_body_hz", "kick_body_ms", "kick_click"]),
     ("filter", &["filter_type", "cutoff", "resonance", "filter_drive", "ladder_resonance", "ladder_drive"]),
     ("drive", &["shaper_drive", "shaper_asym", "master_saturation"]),
@@ -29,7 +30,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "env_loop",
         ],
     ),
-    ("lfo", &["lfo_rate"]),
+    ("lfo", &["lfo_rate", "lfo_sync", "lfo_shape", "lfo_fade", "lfo_to_cutoff", "lfo_to_pitch", "lfo_to_morph"]),
     ("chorus", &["chorus_enabled", "chorus_rate", "chorus_depth", "chorus_feedback", "chorus_mix", "chorus_filter"]),
     ("reverb", &["reverb_mix", "reverb_feedback", "reverb_damp"]),
     ("output", &["gain"]),
@@ -65,7 +66,19 @@ fn label(id: &str) -> &str {
         "env_attack_shape" => "curve",
         "env_velocity_to_attack" => "vel>att",
         "env_loop" => "loop",
+        "noise" => "noise",
+        "voice_mode" => "mode",
+        "glide" => "glide",
+        "unison" => "unison",
+        "unison_detune" => "detune",
+        "unison_spread" => "width",
         "lfo_rate" => "rate",
+        "lfo_sync" => "sync",
+        "lfo_shape" => "shape",
+        "lfo_fade" => "fade in",
+        "lfo_to_cutoff" => "> cutoff",
+        "lfo_to_pitch" => "> pitch",
+        "lfo_to_morph" => "> morph",
         "chorus_enabled" => "on",
         "chorus_rate" => "rate",
         "chorus_depth" => "depth",
@@ -353,7 +366,7 @@ mod tests {
 
     #[test]
     fn sections_wrap_into_rows_that_fit() {
-        for width in [300.0, 700.0, 1100.0, 3000.0] {
+        for width in [300.0, 700.0, 1100.0, 4000.0] {
             let rows = rows(width);
             assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), SECTIONS.len());
             for row in &rows {
@@ -361,6 +374,6 @@ mod tests {
                 assert!(row.len() == 1 || w <= width, "{width}: {w}");
             }
         }
-        assert_eq!(rows(3000.0).len(), 1);
+        assert_eq!(rows(4000.0).len(), 1);
     }
 }

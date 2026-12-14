@@ -58,6 +58,19 @@ unsafe extern "C" {
     fn runedsp_set_reverb_mix(handle: *mut c_void, v: f32);
     fn runedsp_set_reverb_feedback(handle: *mut c_void, v: f32);
     fn runedsp_set_reverb_damp(handle: *mut c_void, v: f32);
+    fn runedsp_set_lfo_shape(handle: *mut c_void, v: u8);
+    fn runedsp_set_lfo_sync(handle: *mut c_void, v: u8);
+    fn runedsp_set_lfo_fade(handle: *mut c_void, v: f32);
+    fn runedsp_set_lfo_to_cutoff(handle: *mut c_void, v: f32);
+    fn runedsp_set_lfo_to_pitch(handle: *mut c_void, v: f32);
+    fn runedsp_set_lfo_to_morph(handle: *mut c_void, v: f32);
+    fn runedsp_set_unison(handle: *mut c_void, v: u8);
+    fn runedsp_set_unison_detune(handle: *mut c_void, v: f32);
+    fn runedsp_set_unison_spread(handle: *mut c_void, v: f32);
+    fn runedsp_set_voice_mode(handle: *mut c_void, v: u8);
+    fn runedsp_set_glide(handle: *mut c_void, v: f32);
+    fn runedsp_set_noise(handle: *mut c_void, v: f32);
+    fn runedsp_set_clock(handle: *mut c_void, bpm: f64, beat: f64);
 }
 
 /// The Zig engine renders in vectors of this many frames.
@@ -89,6 +102,18 @@ const SETTERS: &[(&str, Setter)] = &[
     ("shaper_asym", Setter::Float(runedsp_set_shaper_asymmetry)),
     ("morph", Setter::Float(runedsp_set_morph)),
     ("lfo_rate", Setter::Float(runedsp_set_lfo_rate)),
+    ("lfo_shape", Setter::Byte(runedsp_set_lfo_shape)),
+    ("lfo_sync", Setter::Byte(runedsp_set_lfo_sync)),
+    ("lfo_fade", Setter::Float(runedsp_set_lfo_fade)),
+    ("lfo_to_cutoff", Setter::Float(runedsp_set_lfo_to_cutoff)),
+    ("lfo_to_pitch", Setter::Float(runedsp_set_lfo_to_pitch)),
+    ("lfo_to_morph", Setter::Float(runedsp_set_lfo_to_morph)),
+    ("unison", Setter::Byte(runedsp_set_unison)),
+    ("unison_detune", Setter::Float(runedsp_set_unison_detune)),
+    ("unison_spread", Setter::Float(runedsp_set_unison_spread)),
+    ("voice_mode", Setter::Byte(runedsp_set_voice_mode)),
+    ("glide", Setter::Float(runedsp_set_glide)),
+    ("noise", Setter::Float(runedsp_set_noise)),
     ("master_saturation", Setter::Float(runedsp_set_master_saturation)),
     ("env_attack", Setter::Float(runedsp_set_env_attack_time)),
     ("env_hold", Setter::Float(runedsp_set_env_hold_time)),
@@ -228,6 +253,8 @@ impl Node for RuneSynth {
     fn process(&mut self, info: &BlockInfo, events: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
         let n = info.frames.min(out_l.len()).min(out_r.len());
         self.apply_params();
+        // Song position in beats per frame, for an LFO synced to the tempo.
+        let beats_per_frame = if info.sample_rate > 0.0 { info.tempo / 60.0 / info.sample_rate } else { 0.0 };
         let mut next = 0;
         for i in 0..n {
             if self.vector_pos == VECTOR {
@@ -239,6 +266,8 @@ impl Node for RuneSynth {
                     next += 1;
                 }
                 self.apply_params();
+                let beat = if info.playing { info.song_pos_beats + i as f64 * beats_per_frame } else { -1.0 };
+                unsafe { runedsp_set_clock(self.handle, info.tempo, beat) };
                 unsafe { runedsp_process(self.handle, self.vector.as_mut_ptr(), VECTOR * 2) };
                 self.vector_pos = 0;
             }

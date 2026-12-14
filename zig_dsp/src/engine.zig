@@ -14,6 +14,9 @@ pub const FloatVec = wavetable.FloatVec;
 const SMOOTH_SECONDS: f32 = 0.015;
 /// A stolen voice fades out over this long before it starts the new note.
 const STEAL_FADE_SECONDS: f32 = 0.003;
+/// White noise at full level is far louder than a wave; this brings the
+/// Noise knob's top to about a wave's level.
+const NOISE_GAIN: f32 = 0.5;
 
 pub const FilterType = enum {
     svf,
@@ -100,6 +103,10 @@ pub const Voice = struct {
     ladder_flt: ladder.LadderFilter,
     filter_type: FilterType,
     dst: shaper.AsymmetricShaper,
+    // The right side's own filter and shaper state, used once unison makes
+    // the voice stereo. (The SVF keeps both sides in lanes of one vector.)
+    ladder_r: ladder.LadderFilter,
+    dst_r: shaper.AsymmetricShaper,
     env: envelope.AdsrEnvelope,
     synth_lfo: lfo.Lfo,
     sub_osc: sub.SubOsc,
@@ -109,7 +116,25 @@ pub const Voice = struct {
     base_cutoff: f32,
     env_amount: f32,
     base_morph: f32,
-    lfo_morph_amount: f32,
+
+    // Where the LFO goes: octaves of cutoff, semitones of pitch, steps of
+    // the wavetable. It fades in over `lfo_fade` seconds from each note.
+    lfo_to_cutoff: f32,
+    lfo_to_pitch: f32,
+    lfo_to_morph: f32,
+    lfo_fade_step: f32,
+    lfo_fade_level: f32,
+
+    // Glide: the pitch moves in a straight line in octaves, from where it is
+    // to the new note, in `glide_time` seconds.
+    glide_time: f32,
+    log_now: f32,
+    log_target: f32,
+    glide_step: f32,
+
+    noise_level: f32,
+    noise_rng: u32,
+    sample_rate: f32,
 
     // Smoothed values that follow the knobs (cutoff per sample, morph and
     // shaper drive per 8-sample vector).
@@ -125,6 +150,7 @@ pub const Voice = struct {
     steal_gain: f32,
     steal_step: f32,
     steal_freq: f32,
+    steal_from: f32,
     steal_velocity: f32,
     steal_note_off: bool,
 
@@ -134,6 +160,8 @@ pub const Voice = struct {
         self.ladder_flt = ladder.LadderFilter.init(sample_rate);
         self.filter_type = .svf;
         self.dst = shaper.AsymmetricShaper.init();
+        self.ladder_r = self.ladder_flt;
+        self.dst_r = self.dst;
         self.env = envelope.AdsrEnvelope.init(sample_rate);
         self.synth_lfo = lfo.Lfo.init(sample_rate);
         self.sub_osc = sub.SubOsc.init();
@@ -143,7 +171,21 @@ pub const Voice = struct {
         self.base_cutoff = 120.0;
         self.env_amount = 0.0;
         self.base_morph = 0.0;
-        self.lfo_morph_amount = 0.5;
+
+        self.lfo_to_cutoff = 0.0;
+        self.lfo_to_pitch = 0.0;
+        self.lfo_to_morph = 0.0;
+        self.lfo_fade_step = 1.0;
+        self.lfo_fade_level = 1.0;
+
+        self.glide_time = 0.0;
+        self.log_now = std.math.log2(@as(f32, 55.0));
+        self.log_target = self.log_now;
+        self.glide_step = 0.0;
+
+        self.noise_level = 0.0;
+        self.noise_rng = 0x1234_5679;
+        self.sample_rate = sample_rate;
 
         self.cutoff_now = self.base_cutoff;
         self.morph_now = 0.0;
@@ -156,6 +198,7 @@ pub const Voice = struct {
         self.steal_gain = 1.0;
         self.steal_step = 1.0 / (STEAL_FADE_SECONDS * sample_rate);
         self.steal_freq = 0.0;
+        self.steal_from = 0.0;
         self.steal_velocity = 0.0;
         self.steal_note_off = false;
     }
@@ -167,12 +210,67 @@ pub const Voice = struct {
         self.osc.setMorphPosition(self.morph_now);
         self.drive_now = self.drive_target;
         self.dst.setDrive(self.drive_now);
+        self.dst_r.setDrive(self.drive_now);
     }
 
+    /// Jumps to a pitch (and ends any glide).
     pub fn setFrequency(self: *Voice, freq: f32) void {
-        if (!std.math.isFinite(freq)) return;
+        if (!std.math.isFinite(freq) or freq <= 0.0) return;
         self.base_freq = freq;
+        self.log_now = std.math.log2(freq);
+        self.log_target = self.log_now;
         self.osc.setFrequency(freq);
+    }
+
+    /// Moves to a pitch over the glide time, or at once when glide is off.
+    pub fn glideTo(self: *Voice, freq: f32) void {
+        if (!std.math.isFinite(freq) or freq <= 0.0) return;
+        if (self.glide_time <= 0.0) return self.setFrequency(freq);
+        self.log_target = std.math.log2(freq);
+        const vectors = @max(1.0, self.glide_time * self.sample_rate / @as(f32, VECTOR_SIZE));
+        self.glide_step = @abs(self.log_target - self.log_now) / vectors;
+    }
+
+    pub fn setGlide(self: *Voice, seconds: f32) void {
+        if (!std.math.isFinite(seconds)) return;
+        self.glide_time = std.math.clamp(seconds, 0.0, 5.0);
+    }
+
+    pub fn setUnison(self: *Voice, count: usize) void {
+        if (count > 1 and !self.osc.isStereo()) {
+            // Going stereo: the right side starts from the left side's state.
+            self.ladder_r = self.ladder_flt;
+            self.dst_r = self.dst;
+        }
+        self.osc.setUnison(count);
+    }
+    pub fn setUnisonDetune(self: *Voice, cents: f32) void {
+        self.osc.setDetune(cents);
+    }
+    pub fn setUnisonSpread(self: *Voice, spread: f32) void {
+        self.osc.setSpread(spread);
+    }
+
+    pub fn setLfoToCutoff(self: *Voice, octaves: f32) void {
+        if (!std.math.isFinite(octaves)) return;
+        self.lfo_to_cutoff = std.math.clamp(octaves, -6.0, 6.0);
+    }
+    pub fn setLfoToPitch(self: *Voice, semitones: f32) void {
+        if (!std.math.isFinite(semitones)) return;
+        self.lfo_to_pitch = std.math.clamp(semitones, -24.0, 24.0);
+    }
+    pub fn setLfoToMorph(self: *Voice, steps: f32) void {
+        if (!std.math.isFinite(steps)) return;
+        self.lfo_to_morph = std.math.clamp(steps, -15.0, 15.0);
+    }
+    pub fn setLfoFade(self: *Voice, seconds: f32) void {
+        if (!std.math.isFinite(seconds)) return;
+        const s = std.math.clamp(seconds, 0.0, 10.0);
+        self.lfo_fade_step = if (s <= 0.0) 1.0 else @as(f32, VECTOR_SIZE) / (s * self.sample_rate);
+    }
+    pub fn setNoise(self: *Voice, level: f32) void {
+        if (!std.math.isFinite(level)) return;
+        self.noise_level = std.math.clamp(level, 0.0, 1.0) * NOISE_GAIN;
     }
     pub fn setMorph(self: *Voice, pos: f32) void {
         self.base_morph = std.math.clamp(pos, 0.0, 15.0);
@@ -204,15 +302,20 @@ pub const Voice = struct {
                 self.flt.ic1eq = @splat(0.0);
                 self.flt.ic2eq = @splat(0.0);
             },
-            .ladder => self.ladder_flt.reset(),
+            .ladder => {
+                self.ladder_flt.reset();
+                self.ladder_r.reset();
+            },
         }
         self.filter_type = filter_type;
     }
     pub fn setLadderResonance(self: *Voice, res: f32) void {
         self.ladder_flt.setResonance(res);
+        self.ladder_r.setResonance(res);
     }
     pub fn setLadderDrive(self: *Voice, drive: f32) void {
         self.ladder_flt.setDrive(drive);
+        self.ladder_r.setDrive(drive);
     }
     pub fn setShaperDrive(self: *Voice, drive: f32) void {
         if (!std.math.isFinite(drive)) return;
@@ -220,10 +323,12 @@ pub const Voice = struct {
         if (self.isIdle()) {
             self.drive_now = self.drive_target;
             self.dst.setDrive(self.drive_now);
+            self.dst_r.setDrive(self.drive_now);
         }
     }
     pub fn setShaperAsymmetry(self: *Voice, asym: f32) void {
         self.dst.setAsymmetry(asym);
+        self.dst_r.setAsymmetry(asym);
     }
     pub fn setLfoRate(self: *Voice, freq: f32) void {
         self.synth_lfo.setFrequency(freq);
@@ -289,10 +394,13 @@ pub const Voice = struct {
         if (self.env.isIdle()) {
             self.synth_lfo.reset();
             self.sub_osc.reset();
+            self.osc.scatterPhases();
             self.snapSmoothing();
         }
+        // The LFO fades in again from each new attack.
+        self.lfo_fade_level = @min(1.0, self.lfo_fade_step);
         if (self.kick_env.isEnabled()) {
-            self.osc.phase = @splat(0.0);
+            self.osc.restartPhases();
             self.kick_env.trigger();
         }
         self.env.triggerOn(velocity);
@@ -301,16 +409,43 @@ pub const Voice = struct {
     /// Starts a new note on this voice. A voice that is still sounding fades
     /// out over a few milliseconds first, so a 9th note or a fast run never
     /// cuts the old note off mid-wave.
-    pub fn startNote(self: *Voice, freq: f32, velocity: f32) void {
+    /// `from` is where the pitch starts when glide is on (the note played
+    /// before); with glide off, or `from` equal to `freq`, it starts in tune.
+    pub fn startNote(self: *Voice, from: f32, freq: f32, velocity: f32) void {
         if (self.isIdle()) {
-            self.setFrequency(freq);
+            self.setFrequency(from);
+            self.glideTo(freq);
             self.noteOn(velocity);
             return;
         }
         self.steal_pending = true;
+        self.steal_from = from;
         self.steal_freq = freq;
         self.steal_velocity = velocity;
         self.steal_note_off = false;
+    }
+
+    /// A new note on a sounding voice without a new attack (legato): only the
+    /// pitch moves, gliding when glide is on.
+    pub fn legatoTo(self: *Voice, freq: f32) void {
+        if (self.steal_pending) {
+            self.steal_freq = freq;
+            return;
+        }
+        self.glideTo(freq);
+    }
+
+    /// A new note on a sounding voice with a new attack from where the
+    /// envelope is now (mono mode).
+    pub fn retrigger(self: *Voice, freq: f32, velocity: f32, glide: bool) void {
+        if (self.steal_pending) {
+            self.steal_freq = freq;
+            self.steal_velocity = velocity;
+            self.steal_note_off = false;
+            return;
+        }
+        if (glide) self.glideTo(freq) else self.setFrequency(freq);
+        self.noteOn(velocity);
     }
 
     pub fn noteOff(self: *Voice) void {
@@ -326,75 +461,119 @@ pub const Voice = struct {
         self.steal_gain = 1.0;
         // The output is already silent here, so a hard reset is inaudible.
         self.env.reset();
-        self.setFrequency(self.steal_freq);
+        self.setFrequency(self.steal_from);
+        self.glideTo(self.steal_freq);
         self.noteOn(self.steal_velocity);
         if (self.steal_note_off) self.env.triggerOff();
         self.steal_note_off = false;
     }
 
-    pub fn processBlock(self: *Voice, out_buffer: []f32) void {
+    fn nextNoise(self: *Voice) f32 {
+        self.noise_rng ^= self.noise_rng << 13;
+        self.noise_rng ^= self.noise_rng >> 17;
+        self.noise_rng ^= self.noise_rng << 5;
+        return (@as(f32, @floatFromInt(self.noise_rng >> 8)) / 8388608.0) - 1.0;
+    }
+
+    /// One vector of this voice. A voice with one unison copy is mono and
+    /// writes the same samples to both sides.
+    pub fn processBlock(self: *Voice, out_l: []f32, out_r: []f32) void {
+        // Glide, once per vector, in a straight line in octaves.
+        if (self.log_now != self.log_target) {
+            if (@abs(self.log_target - self.log_now) <= self.glide_step) {
+                self.log_now = self.log_target;
+            } else if (self.log_target > self.log_now) {
+                self.log_now += self.glide_step;
+            } else {
+                self.log_now -= self.glide_step;
+            }
+            self.base_freq = std.math.exp2(self.log_now);
+        }
+
+        // The LFO at control rate, faded in from the note's start.
+        const lfo_val = self.synth_lfo.value() * self.lfo_fade_level;
+        self.synth_lfo.advance(@as(f32, VECTOR_SIZE));
+        self.lfo_fade_level = @min(1.0, self.lfo_fade_level + self.lfo_fade_step);
+        const pitch_mult = if (self.lfo_to_pitch != 0.0) std.math.exp2(lfo_val * self.lfo_to_pitch / 12.0) else 1.0;
+        const cutoff_mult = if (self.lfo_to_cutoff != 0.0) std.math.exp2(lfo_val * self.lfo_to_cutoff) else 1.0;
+
         // Glide morph and shaper drive towards the knobs, once per vector.
         self.morph_now += (self.base_morph - self.morph_now) * self.smooth_vector;
-        self.osc.setMorphPosition(self.morph_now);
+        self.osc.setMorphPosition(std.math.clamp(self.morph_now + lfo_val * self.lfo_to_morph, 0.0, 15.0));
         self.drive_now += (self.drive_target - self.drive_now) * self.smooth_vector;
         self.dst.setDrive(self.drive_now);
+        self.dst_r.setDrive(self.drive_now);
 
+        const freq = self.base_freq * pitch_mult;
         var clicks: [VECTOR_SIZE]f32 = [_]f32{0.0} ** VECTOR_SIZE;
         if (self.kick_env.isEnabled()) {
-            const k = self.kick_env.stepVector(self.base_freq);
+            const k = self.kick_env.stepVector(freq);
             self.osc.setFrequency(k.freq);
             clicks = k.clicks;
         } else {
-            self.osc.setFrequency(self.base_freq);
+            self.osc.setFrequency(std.math.clamp(freq, 1.0, 20_000.0));
         }
 
-        var osc_out_arr: [VECTOR_SIZE]f32 = undefined;
-        self.osc.process_block(&osc_out_arr);
-        const raw_vector = @as(FloatVec, osc_out_arr);
+        var osc_l: [VECTOR_SIZE]f32 = undefined;
+        var osc_r: [VECTOR_SIZE]f32 = undefined;
+        self.osc.process_block_stereo(&osc_l, &osc_r);
+        const stereo = self.osc.isStereo();
 
-        var lfo_vec: [VECTOR_SIZE]f32 = undefined;
         var env_vec: [VECTOR_SIZE]f32 = undefined;
-
         inline for (0..VECTOR_SIZE) |i| {
-            lfo_vec[i] = self.synth_lfo.process();
             env_vec[i] = self.env.process();
         }
 
-        var filtered_arr: [VECTOR_SIZE]f32 = undefined;
+        var filt_l: [VECTOR_SIZE]f32 = undefined;
+        var filt_r: [VECTOR_SIZE]f32 = undefined;
         inline for (0..VECTOR_SIZE) |i| {
             self.cutoff_now += (self.base_cutoff - self.cutoff_now) * self.smooth_sample;
-            const modulated_cutoff = std.math.clamp(self.cutoff_now + (env_vec[i] * self.env_amount), 20.0, 20000.0);
+            const modulated_cutoff = std.math.clamp((self.cutoff_now + (env_vec[i] * self.env_amount)) * cutoff_mult, 20.0, 20000.0);
 
             const sub_sample = self.sub_osc.process(self.osc.phase_step[i]);
-            const mixed_sample = raw_vector[i] + sub_sample + clicks[i];
+            const noise = if (self.noise_level > 0.0) self.nextNoise() * self.noise_level else 0.0;
+            const common = sub_sample + clicks[i] + noise;
+            const in_l = osc_l[i] + common;
+            const in_r = osc_r[i] + common;
 
             switch (self.filter_type) {
                 .svf => {
                     self.flt.setCutoff(modulated_cutoff);
-                    const single_sample: FloatVec = @splat(mixed_sample);
-                    const filtered_sample = self.flt.process_vector(single_sample);
-                    filtered_arr[i] = filtered_sample[0];
+                    // lane 0 is the left side, lane 1 the right; in mono
+                    // every lane carries the same sample, as before.
+                    var v: FloatVec = @splat(in_l);
+                    if (stereo) v[1] = in_r;
+                    const y = self.flt.process_vector(v);
+                    filt_l[i] = y[0];
+                    filt_r[i] = if (stereo) y[1] else y[0];
                 },
                 .ladder => {
                     self.ladder_flt.setCutoff(modulated_cutoff);
-                    filtered_arr[i] = self.ladder_flt.process(mixed_sample);
+                    filt_l[i] = self.ladder_flt.process(in_l);
+                    if (stereo) {
+                        self.ladder_r.setCutoff(modulated_cutoff);
+                        filt_r[i] = self.ladder_r.process(in_r);
+                    } else {
+                        filt_r[i] = filt_l[i];
+                    }
                 },
             }
         }
-        const filtered_vector = @as(FloatVec, filtered_arr);
 
-        const shaped_vector = self.dst.process_vector(filtered_vector);
         const env_vector = @as(FloatVec, env_vec);
-        const final_vector = shaped_vector * env_vector;
+        const shaped_l = self.dst.process_vector(@as(FloatVec, filt_l)) * env_vector;
+        const shaped_r = if (stereo) self.dst_r.process_vector(@as(FloatVec, filt_r)) * env_vector else shaped_l;
 
         inline for (0..VECTOR_SIZE) |i| {
-            out_buffer[i] = final_vector[i];
+            out_l[i] = shaped_l[i];
+            out_r[i] = shaped_r[i];
         }
 
         if (self.steal_pending) {
             for (0..VECTOR_SIZE) |i| {
                 self.steal_gain = @max(self.steal_gain - self.steal_step, 0.0);
-                out_buffer[i] *= self.steal_gain;
+                out_l[i] *= self.steal_gain;
+                out_r[i] *= self.steal_gain;
             }
             if (self.steal_gain <= 0.0) self.finishSteal();
         }
@@ -410,6 +589,7 @@ test "knob changes glide on a sounding voice and jump on a silent one" {
     defer std.testing.allocator.destroy(v);
     v.initInto(48000.0);
     var buf: [VECTOR_SIZE]f32 = undefined;
+    var buf_r: [VECTOR_SIZE]f32 = undefined;
 
     // silent voice: takes the value at once
     v.setCutoff(800.0);
@@ -419,14 +599,14 @@ test "knob changes glide on a sounding voice and jump on a silent one" {
 
     v.setFrequency(110.0);
     v.noteOn(1.0);
-    for (0..10) |_| v.processBlock(&buf);
+    for (0..10) |_| v.processBlock(&buf, &buf_r);
     v.setCutoff(8000.0);
     v.setMorph(12.0);
-    v.processBlock(&buf);
+    v.processBlock(&buf, &buf_r);
     // one vector later: moved, but only a little
     try std.testing.expect(v.cutoff_now > 800.0 and v.cutoff_now < 2000.0);
     try std.testing.expect(v.morph_now > 4.0 and v.morph_now < 6.0);
-    for (0..1200) |_| v.processBlock(&buf); // 200 ms
+    for (0..1200) |_| v.processBlock(&buf, &buf_r); // 200 ms
     try std.testing.expect(@abs(v.cutoff_now - 8000.0) < 10.0);
     try std.testing.expect(@abs(v.morph_now - 12.0) < 0.01);
 }
