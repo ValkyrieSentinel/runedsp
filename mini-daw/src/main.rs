@@ -61,6 +61,12 @@ EXPORT (no JACK needed; give --render more than once for several files):
     --no-tail           Stop at the end of the song; by default the reverb
                         and delay ring out until they are quiet
     --bits N            16, 24 (default) or 32 (float, WAV only)
+    --dither KIND       At 16 bits: shaped (default; the hiss moved up out
+                        of the ear's most sensitive range), tpdf (flat) or off
+    --normalize LUFS    Bring the file to this loudness, -40 to -5 (-14 for
+                        streaming, -23 for broadcast); the true peak stays
+                        under the limiter's ceiling (-1 dBTP unless the
+                        project sets limiter.ceiling)
     --sample-rate HZ    Sample rate (default 48000)
     -h, --help          This help
 
@@ -102,7 +108,12 @@ KEYS (JACK mode, type and press Enter):
     rec cancel         drop the take
     export F           export the song now: F.wav, .flac, .mp3 or .mid
                        (export F 2: track 2 only; export F loops 4,
-                       export F bars 8, export F bits 16, export F notail)
+                       export F bars 8, export F bits 16, export F notail,
+                       export F normalize -14, export F dither tpdf)
+    loudness           the master's loudness (EBU R128): momentary,
+                       short-term, integrated, range and true peak
+    loudness reset     start the integrated measurement over
+    limiter -1         the master limiter's ceiling in dBTP (-12 to 0)
   built-in synth on the selected track:
     set cutoff 800     change a parameter (`params` lists them all)
     params             show every parameter and its value
@@ -135,6 +146,8 @@ struct Options {
     loops: Option<f64>,
     bars: Option<f64>,
     bits: Option<u16>,
+    dither: mini_daw::dsp::dither::Dither,
+    normalize: Option<f32>,
     track: Option<String>,
     no_tail: bool,
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -169,6 +182,8 @@ fn parse_args() -> Result<Options, String> {
         loops: None,
         bars: None,
         bits: None,
+        dither: Default::default(),
+        normalize: None,
         track: None,
         no_tail: false,
         gui: false,
@@ -215,6 +230,20 @@ fn parse_args() -> Result<Options, String> {
             "--loops" => o.loops = Some(number(value("--loops")?, "--loops")?),
             "--bars" => o.bars = Some(number(value("--bars")?, "--bars")?),
             "--bits" => o.bits = Some(number(value("--bits")?, "--bits")? as u16),
+            "--dither" => {
+                let v = value("--dither")?;
+                o.dither = mini_daw::dsp::dither::Dither::parse(&v)
+                    .ok_or_else(|| format!("--dither is shaped, tpdf or off, not {v:?}"))?;
+            }
+            "--normalize" => {
+                let v = value("--normalize")?;
+                o.normalize = Some(
+                    v.parse::<f32>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .ok_or("--normalize needs a loudness in LUFS, such as -14")?,
+                );
+            }
             "--track" => o.track = Some(value("--track")?),
             "--no-tail" => o.no_tail = true,
             "--gui" => {
@@ -340,6 +369,8 @@ fn run_offline(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
         length,
         tail: !o.no_tail && o.seconds.is_none(),
         track,
+        dither: o.dither,
+        normalize: o.normalize,
     };
     for file in &o.render {
         let report = export::export(spec, file, &settings)?;

@@ -4,12 +4,13 @@
 
 use std::path::Path;
 
+use crate::dsp::dither::{Dither, quantize};
 use crate::engine::Engine;
-use crate::export::quantize;
 
 /// Renders `frames` samples in blocks of `block` frames. The calling thread
 /// acts as the audio thread.
 pub fn render(engine: &mut Engine, frames: usize, block: usize) -> (Vec<f32>, Vec<f32>) {
+    crate::dsp::denormal::flush_to_zero();
     let block = block.max(1);
     let mut left = vec![0.0f32; frames];
     let mut right = vec![0.0f32; frames];
@@ -22,14 +23,26 @@ pub fn render(engine: &mut Engine, frames: usize, block: usize) -> (Vec<f32>, Ve
     (left, right)
 }
 
-/// Writes a stereo 32-bit float WAV.
-/// Writes a stereo WAV with `bits` (`16`, `24`, or `32` for float).
+/// Writes a stereo WAV with `bits` (`16`, `24`, or `32` for float), with
+/// the default dither at 16 bits.
 pub fn write_wav(
     path: &Path,
     sample_rate: u32,
     left: &[f32],
     right: &[f32],
     bits: u16,
+) -> Result<(), String> {
+    write_wav_dithered(path, sample_rate, left, right, bits, Dither::default())
+}
+
+/// Writes a stereo WAV with `bits`, dithered as `dither` says at 16 bits.
+pub fn write_wav_dithered(
+    path: &Path,
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    bits: u16,
+    dither: Dither,
 ) -> Result<(), String> {
     if left.len() != right.len() {
         return Err(format!(
@@ -70,7 +83,7 @@ pub fn write_wav(
         sample_format: hound::SampleFormat::Int,
     };
     let mut w = hound::WavWriter::create(path, spec).map_err(err)?;
-    let (l, r) = (quantize(left, bits, 1), quantize(right, bits, 2));
+    let (l, r) = (quantize(left, bits, dither, 1), quantize(right, bits, dither, 2));
     for (&a, &b) in l.iter().zip(&r) {
         if bits == 16 {
             w.write_sample(a as i16).map_err(err)?;

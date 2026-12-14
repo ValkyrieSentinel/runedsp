@@ -9,6 +9,7 @@
 //! reverb.decay = 2.5            # any reverb setting
 //! master.fx1 = eq               # insert effects on the master, fx1 to fx4
 //! master.fx1.high_gain = 1.5
+//! limiter.ceiling = -1          # the master limiter's ceiling, dBTP
 //!
 //! [track bass]
 //! instrument = runedsp          # runedsp, plugin or test-tone
@@ -192,6 +193,8 @@ pub struct ProjectSpec {
     pub tempo: Option<f64>,
     pub master_db: f32,
     pub master_fx: FxSlots,
+    /// The master limiter's ceiling in dBTP.
+    pub limiter_ceiling_db: f32,
     pub reverb_return_db: f32,
     /// Reverb settings that differ from the defaults, as (id, value) text.
     pub reverb: Vec<(String, String)>,
@@ -223,6 +226,7 @@ impl Default for ProjectSpec {
             tempo: None,
             master_db: 0.0,
             master_fx: Default::default(),
+            limiter_ceiling_db: crate::dsp::limiter::DEFAULT_CEILING_DB,
             reverb_return_db: 0.0,
             reverb: Vec::new(),
             sidechain: None,
@@ -344,6 +348,14 @@ impl ProjectSpec {
                     }
                     "master" => p.master_db = number(value).map_err(at)? as f32,
                     "reverb.return" => p.reverb_return_db = number(value).map_err(at)? as f32,
+                    "limiter.ceiling" => {
+                        use crate::dsp::limiter::{MAX_CEILING_DB, MIN_CEILING_DB};
+                        let db = number(value).map_err(at)? as f32;
+                        if !(MIN_CEILING_DB..=MAX_CEILING_DB).contains(&db) {
+                            return Err(at(format!("limiter.ceiling is {MIN_CEILING_DB} to {MAX_CEILING_DB} dBTP")));
+                        }
+                        p.limiter_ceiling_db = db;
+                    }
                     k if k.starts_with("sidechain.") => {
                         let sc = sidechain.get_or_insert_with(|| SidechainSpec::new("", ""));
                         match &k["sidechain.".len()..] {
@@ -458,6 +470,9 @@ impl ProjectSpec {
         s.push_str(&format!("master = {}\n", trim_num(self.master_db as f64)));
         if self.reverb_return_db != 0.0 {
             s.push_str(&format!("reverb.return = {}\n", trim_num(self.reverb_return_db as f64)));
+        }
+        if self.limiter_ceiling_db != crate::dsp::limiter::DEFAULT_CEILING_DB {
+            s.push_str(&format!("limiter.ceiling = {}\n", trim_num(self.limiter_ceiling_db as f64)));
         }
         for (id, value) in &self.reverb {
             s.push_str(&format!("reverb.{id} = {value}\n"));
@@ -1219,6 +1234,7 @@ impl Session {
             tempo: Some(tempo),
             master_db: mixer.master().volume_db(),
             master_fx: read_fx(mixer.master().fx()),
+            limiter_ceiling_db: mixer.master_bus().ceiling_db(),
             reverb_return_db: mixer.reverb_return().volume_db(),
             reverb: mixer.reverb().changed(),
             sidechain,
@@ -1252,6 +1268,7 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
     }
     let mut graph = Graph::new(max_frames);
     graph.set_master_volume_db(spec.master_db);
+    graph.set_limiter_ceiling_db(spec.limiter_ceiling_db);
     apply_fx(&spec.master_fx, graph.master_strip().fx()).map_err(|e| format!("master: {e}"))?;
     graph.reverb_return_strip().set_volume_db(spec.reverb_return_db);
     for (id, value) in &spec.reverb {
@@ -1470,6 +1487,22 @@ solo = yes
         assert!(p.to_text(base).contains("plugin = plugins/keys.clap"));
         let demo = ProjectSpec::demo();
         assert_eq!(ProjectSpec::parse(&demo.to_text(base), base).unwrap().0, demo);
+    }
+
+    #[test]
+    fn the_limiter_ceiling_is_saved_and_checked() {
+        let base = Path::new("/songs");
+        let text = "limiter.ceiling = -0.5\n[track a]\ninstrument = test-tone\nclip = none\n";
+        let (p, _) = ProjectSpec::parse(text, base).unwrap();
+        assert_eq!(p.limiter_ceiling_db, -0.5);
+        assert!(p.to_text(base).contains("limiter.ceiling = -0.5"));
+        assert_eq!(ProjectSpec::parse(&p.to_text(base), base).unwrap().0, p);
+        // the default is not written
+        assert!(!ProjectSpec::demo().to_text(base).contains("limiter"));
+        assert!(ProjectSpec::parse("limiter.ceiling = 2\n", base).is_err());
+        let (graph, _) = build(&p, 48_000.0, 64).unwrap();
+        let mut graph = graph;
+        assert_eq!(graph.freeze().master_bus().ceiling_db(), -0.5);
     }
 
     #[test]

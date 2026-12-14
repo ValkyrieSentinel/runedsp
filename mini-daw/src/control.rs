@@ -144,6 +144,19 @@ pub fn print_tracks(con: &Console, session: &Session, mixer: &Mixer) {
     );
 }
 
+/// `M -14.2  S -14.8  I -15.1 LUFS  LRA 6.3 LU  TP -1.2 dBTP`.
+pub fn loudness_text(r: &crate::dsp::loudness::Reading) -> String {
+    let v = |x: Option<f64>| x.map_or("-".to_string(), |x| format!("{x:.1}"));
+    format!(
+        "M {}  S {}  I {} LUFS  LRA {} LU  TP {} dBTP",
+        v(r.momentary),
+        v(r.short_term),
+        v(r.integrated),
+        v(r.range),
+        v(r.true_peak_db)
+    )
+}
+
 pub fn meter_text(peaks: (f32, f32)) -> String {
     let peak = peaks.0.max(peaks.1);
     let db = gain_to_db(peak);
@@ -310,6 +323,36 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
                     }
                 }
                 Err(e) => say!(con, "{e}"),
+            }
+            Outcome::Done
+        }
+        "loudness" | "lufs" => {
+            let bus = mixer.master_bus();
+            if args.first() == Some(&"reset") {
+                bus.loudness().request_reset();
+                say!(con, "loudness: measuring from now");
+            } else {
+                say!(con, "{}", loudness_text(&bus.loudness().reading()));
+            }
+            Outcome::Done
+        }
+        "limiter" => {
+            let bus = mixer.master_bus();
+            match args.first().map(|v| v.parse::<f32>()) {
+                Some(Ok(v)) => {
+                    bus.set_ceiling_db(v);
+                    say!(con, "limiter: ceiling {:.1} dBTP", bus.ceiling_db());
+                }
+                Some(Err(_)) => say!(con, "usage: limiter -1  (the ceiling in dBTP, -12 to 0)"),
+                None => say!(
+                    con,
+                    "limiter: ceiling {:.1} dBTP, {}",
+                    bus.ceiling_db(),
+                    match bus.take_gain_reduction_db() {
+                        g if g < -0.05 => format!("reducing up to {:.1} dB since the last look", -g),
+                        _ => "idle since the last look".to_string(),
+                    }
+                ),
             }
             Outcome::Done
         }
@@ -697,7 +740,8 @@ pub fn rec_command(args: &[&str], session: &mut Session, handle: &mut EngineHand
 pub fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, studio: &Studio) {
     let con = studio.console.clone();
     const USAGE: &str = "usage: export song.wav  (or .flac .mp3 .mid; then optionally a track, \
-                         loops N, bars N, bits 16|24|32, notail)";
+                         loops N, bars N, bits 16|24|32, notail, normalize -14, \
+                         dither shaped|tpdf|off)";
     let Some((file, rest)) = args.split_first() else {
         say!(con, "{USAGE}");
         return;
@@ -706,6 +750,28 @@ pub fn export_command(args: &[&str], session: &Session, handle: &EngineHandle, s
     let mut i = 0;
     while i < rest.len() {
         let value = rest.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        if rest[i] == "normalize" || rest[i] == "dither" {
+            let arg = rest.get(i + 1).copied().unwrap_or("");
+            if rest[i] == "normalize" {
+                match arg.parse::<f32>() {
+                    Ok(v) if v.is_finite() => settings.normalize = Some(v),
+                    _ => {
+                        say!(con, "usage: export song.wav normalize -14  (LUFS)");
+                        return;
+                    }
+                }
+            } else {
+                match crate::dsp::dither::Dither::parse(arg) {
+                    Some(d) => settings.dither = d,
+                    None => {
+                        say!(con, "usage: export song.wav bits 16 dither shaped  (or tpdf, off)");
+                        return;
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
         match (rest[i], value) {
             ("loops", Some(v)) => settings.length = Length::Loops(v),
             ("bars", Some(v)) => settings.length = Length::Bars(v),
@@ -987,6 +1053,26 @@ pub fn export_text(file: &Path, report: &export::Report, settings: &Settings) ->
     }
     if let Some(bits) = settings.bits {
         out.push_str(&format!(" {bits}-bit"));
+        if bits == 16 && settings.dither != crate::dsp::dither::Dither::default() {
+            out.push_str(&format!(", dither {}", settings.dither.name()));
+        }
+    }
+    if let Some((gain, limited)) = report.normalized {
+        out.push_str(&format!("\n  normalized by {gain:+.1} dB"));
+        if limited {
+            out.push_str(", the limiter held the true peak down");
+        }
+    }
+    if let Some(r) = &report.loudness {
+        out.push_str(&format!(
+            "\n  loudness: I {} LUFS, LRA {} LU, true peak {} dBTP",
+            r.integrated.map_or("-".into(), |x| format!("{x:.1}")),
+            r.range.map_or("-".into(), |x| format!("{x:.1}")),
+            r.true_peak_db.map_or("-".into(), |x| format!("{x:.1}")),
+        ));
+        if report.format == export::Format::Mp3 {
+            out.push_str(" (before MP3 encoding)");
+        }
     }
     out
 }
@@ -1041,6 +1127,7 @@ mod tests {
         let (_engine, mut handle) = Engine::new(graph, Transport::new(48_000.0, session.tempo));
         let mut studio = Studio::new(48_000, std::env::temp_dir());
         let con = studio.console.clone();
+        let mixer = Arc::clone(handle.mixer());
         let mut run = |line: &str| command(line, &mut session, &mut handle, &mut studio);
 
         assert!(matches!(run("t 128"), Outcome::Send(Command::SetTempo(t)) if t == 128.0));
@@ -1059,9 +1146,20 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("unknown command")), "{lines:?}");
         assert!(con.drain().is_empty());
 
-        let mixer = handle.mixer();
         assert_eq!(mixer.tracks()[1].volume_db(), -6.0);
         assert!(mixer.tracks()[0].is_muted());
         assert_eq!(mixer.tracks()[0].fx().slots()[0].kind(), Some(FxKind::Eq));
+
+        run("limiter -0.5");
+        run("limiter");
+        run("loudness");
+        run("loudness reset");
+        let lines = con.drain();
+        assert!(lines.iter().any(|l| l.contains("ceiling -0.5 dBTP")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("idle since the last look")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("M - ") && l.contains("LUFS")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("measuring from now")), "{lines:?}");
+        assert_eq!(mixer.master_bus().ceiling_db(), -0.5);
+        assert!(mixer.master_bus().loudness().take_reset());
     }
 }
