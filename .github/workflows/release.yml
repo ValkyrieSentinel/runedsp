@@ -11,7 +11,7 @@ name: Release builds
 on:
   push:
     tags: ["v*"]
-    branches: [claude/release-builds]  # TEMP: test run
+
   workflow_dispatch:
   pull_request:
     paths:

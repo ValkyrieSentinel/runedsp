@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [master, claude/release-builds]  # TEMP: test run
+    branches: [master]
   pull_request:
 
 permissions:
