@@ -20,17 +20,18 @@ This repository is the sound only: the Zig engine, the effects, a Rust library a
 ## What works right now
 
 - **8-voice polyphony** with voice stealing
-- **Wavetable oscillator** with morph between 16 waveforms
+- **Wavetable oscillator** with morph between 16 waveforms, band-limited per octave up to the top of the hearing range
 - **TPT state-variable filter** (lowpass/bandpass/highpass)
 - **Moog-style 4-pole ladder filter** (ZDF, input saturation, self-oscillates at max resonance)
-- **Asymmetric waveshaper** for distortion
+- **Asymmetric waveshaper** for distortion, anti-aliased (first-order ADAA)
 - **ADSR envelope** with multiple curve shapes
 - **Unison**: 1 to 7 detuned copies per voice, spread across the stereo field
 - **Voice modes**: poly, mono and legato, with glide between notes
 - **LFO** with five shapes and fade-in, to cutoff, pitch and wavetable morph, free or synced to the song
 - **Noise** in the voice before the filter
 - **Stereo chorus** with filter and feedback
-- **Sub-oscillator** (-1 or -2 octaves)
+- **Sub-oscillator** (-1 or -2 octaves), square and triangle anti-aliased with PolyBLEP / PolyBLAMP
+- **De-click**: every note's start and end is rounded off over about a millisecond, and a DC blocker keeps the output centred
 - **Stereo reverb** with damping
 - **Rust ↔ Zig FFI** via nih-plug
 - **Effects** as a library: EQ, compressor, delay, drive, crush, chorus, flanger, phaser, auto-filter, tremolo, tape, reverb
@@ -41,7 +42,7 @@ This repository is the sound only: the Zig engine, the effects, a Rust library a
 
 ## What's still broken
 
-- No anti-aliasing (high notes alias)
+- The filters' own drive (SVF and ladder) still shapes one sample at a time, so a hard filter drive on bright high notes can alias a little
 - Reverb is naive (single delay line)
 - No modulation matrix
 - No GUI for the plugin itself yet
@@ -100,10 +101,9 @@ Rust host (mini-daw) → runedsp crate → Zig (lib.zig) → Speakers
 
 ## What's next
 
-1. BLEP oscillator
-2. FDN reverb
-3. Modulation matrix
-4. egui GUI for the plugin
+1. FDN reverb
+2. Modulation matrix
+3. egui GUI for the plugin
 
 ---
 
