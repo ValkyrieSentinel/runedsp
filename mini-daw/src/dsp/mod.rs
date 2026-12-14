@@ -73,5 +73,9 @@ pub fn db_to_gain(db: f64) -> f64 {
 /// A linear level to dB; silence reads as `-inf`.
 #[inline]
 pub fn gain_to_db(g: f64) -> f64 {
-    if g > 0.0 { 20.0 * g.log10() } else { f64::NEG_INFINITY }
+    if g > 0.0 {
+        20.0 * g.log10()
+    } else {
+        f64::NEG_INFINITY
+    }
 }

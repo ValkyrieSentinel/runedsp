@@ -127,7 +127,11 @@ impl Limiter {
 
     /// Sets the ceiling in dBTP, clamped to `MIN_CEILING_DB..=MAX_CEILING_DB`.
     pub fn set_ceiling_db(&mut self, db: f32) {
-        let db = if db.is_finite() { db.clamp(MIN_CEILING_DB, MAX_CEILING_DB) } else { DEFAULT_CEILING_DB };
+        let db = if db.is_finite() {
+            db.clamp(MIN_CEILING_DB, MAX_CEILING_DB)
+        } else {
+            DEFAULT_CEILING_DB
+        };
         self.ceiling = db_gain(db);
     }
 
@@ -193,8 +197,10 @@ impl Limiter {
             *b = (self.dr[read] * gain).clamp(-ceiling, ceiling);
             self.n += 1;
             // keep the running sum from drifting over hours
-            if self.n % (1 << 20) == 0 {
-                self.box_sum = (0..w).map(|k| self.boxbuf[(self.n as usize).wrapping_sub(1 + k) & MASK] as f64).sum();
+            if self.n.is_multiple_of(1 << 20) {
+                self.box_sum = (0..w)
+                    .map(|k| self.boxbuf[(self.n as usize).wrapping_sub(1 + k) & MASK] as f64)
+                    .sum();
             }
         }
     }
@@ -241,7 +247,9 @@ mod tests {
 
     #[test]
     fn quiet_audio_passes_unchanged_but_delayed() {
-        let x: Vec<f32> = (0..4_800).map(|i| 0.5 * (2.0 * PI * 440.0 * i as f64 / SR).sin() as f32).collect();
+        let x: Vec<f32> = (0..4_800)
+            .map(|i| 0.5 * (2.0 * PI * 440.0 * i as f64 / SR).sin() as f32)
+            .collect();
         let (mut l, mut r) = (x.clone(), x.clone());
         let mut lim = Limiter::new();
         run(&mut lim, &mut l, &mut r);
@@ -256,12 +264,30 @@ mod tests {
     #[test]
     fn hot_audio_never_passes_the_ceiling_even_between_samples() {
         for (name, gain, x) in [
-            ("sine fs/4", 4.0, (0..48_000).map(|i| (PI / 2.0 * i as f64 + PI / 4.0).sin() as f32).collect::<Vec<_>>()),
+            (
+                "sine fs/4",
+                4.0,
+                (0..48_000)
+                    .map(|i| (PI / 2.0 * i as f64 + PI / 4.0).sin() as f32)
+                    .collect::<Vec<_>>(),
+            ),
             ("noise", 3.0, noise(48_000, 7)),
-            ("bursts", 8.0, (0..48_000).map(|i| if (i / 2_400) % 2 == 0 { 0.05 } else { 1.0 } * (i as f32 * 0.31).sin()).collect()),
+            (
+                "bursts",
+                8.0,
+                (0..48_000)
+                    .map(
+                        |i| if (i / 2_400) % 2 == 0 { 0.05 } else { 1.0 } * (i as f32 * 0.31).sin(),
+                    )
+                    .collect(),
+            ),
         ] {
             // with silence after, so the limiter's delayed output comes out
-            let mut l: Vec<f32> = x.iter().map(|s| s * gain).chain(std::iter::repeat_n(0.0, 4_800)).collect();
+            let mut l: Vec<f32> = x
+                .iter()
+                .map(|s| s * gain)
+                .chain(std::iter::repeat_n(0.0, 4_800))
+                .collect();
             let mut r = l.clone();
             let mut lim = Limiter::new();
             run(&mut lim, &mut l, &mut r);
@@ -275,7 +301,13 @@ mod tests {
     fn the_gain_moves_smoothly_with_no_steps() {
         // a sudden loud sine after silence: the limiter must not click
         let mut l: Vec<f32> = (0..9_600)
-            .map(|i| if i < 4_800 { 0.0 } else { 3.0 * (2.0 * PI * 100.0 * i as f64 / SR).sin() as f32 })
+            .map(|i| {
+                if i < 4_800 {
+                    0.0
+                } else {
+                    3.0 * (2.0 * PI * 100.0 * i as f64 / SR).sin() as f32
+                }
+            })
             .collect();
         let x = l.clone();
         let mut r = l.clone();

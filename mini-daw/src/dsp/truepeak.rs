@@ -57,7 +57,11 @@ impl TruePeak {
     /// reconstructed wave in the interval it ends, `LATENCY` samples back.
     #[inline]
     pub fn push(&mut self, x: f32) -> f32 {
-        self.idx = if self.idx == 0 { TAPS_PER_PHASE - 1 } else { self.idx - 1 };
+        self.idx = if self.idx == 0 {
+            TAPS_PER_PHASE - 1
+        } else {
+            self.idx - 1
+        };
         self.hist[self.idx] = x;
         self.hist[self.idx + TAPS_PER_PHASE] = x;
         let w = &self.hist[self.idx..self.idx + TAPS_PER_PHASE];
@@ -90,7 +94,9 @@ mod tests {
     use std::f64::consts::PI;
 
     fn sine(freq: f64, sr: f64, n: usize, phase: f64) -> Vec<f32> {
-        (0..n).map(|i| (2.0 * PI * freq * i as f64 / sr + phase).sin() as f32).collect()
+        (0..n)
+            .map(|i| (2.0 * PI * freq * i as f64 / sr + phase).sin() as f32)
+            .collect()
     }
 
     #[test]
@@ -98,7 +104,7 @@ mod tests {
         // the classic case: fs/4 at 45 degrees, every sample at 0.707
         let x = sine(12_000.0, 48_000.0, 4_800, PI / 4.0);
         let sample_peak = x.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!((sample_peak - 0.7071).abs() < 1e-3);
+        assert!((sample_peak - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
         let tp = 20.0 * measure(&x).log10();
         assert!(tp.abs() < 0.2, "true peak {tp:.3} dB, should be 0");
     }
@@ -115,10 +121,17 @@ mod tests {
                 let mut d = TruePeak::new();
                 let peak = x.iter().enumerate().fold(0.0f32, |m, (i, &s)| {
                     let p = d.push(s);
-                    if (200..4_600).contains(&i) { m.max(p) } else { m }
+                    if (200..4_600).contains(&i) {
+                        m.max(p)
+                    } else {
+                        m
+                    }
                 });
                 let tp = 20.0 * (peak as f64).log10();
-                assert!((-0.4..=0.2).contains(&tp), "{freq} Hz, phase {k}/8: {tp:.3} dB");
+                assert!(
+                    (-0.4..=0.2).contains(&tp),
+                    "{freq} Hz, phase {k}/8: {tp:.3} dB"
+                );
             }
         }
     }
@@ -133,6 +146,9 @@ mod tests {
                 best = (i, p);
             }
         }
-        assert!((best.0 as isize - TruePeak::LATENCY as isize).abs() <= 1, "{best:?}");
+        assert!(
+            (best.0 as isize - TruePeak::LATENCY as isize).abs() <= 1,
+            "{best:?}"
+        );
     }
 }

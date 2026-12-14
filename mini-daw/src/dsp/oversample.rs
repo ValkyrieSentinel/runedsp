@@ -303,7 +303,12 @@ impl Oversampler {
     /// Up-samples `l` and `r`, runs `effect` on the faster signal, and
     /// down-samples it back in place. Blocks longer than `max_frames` are
     /// done in pieces.
-    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], mut effect: impl FnMut(&mut [f32], &mut [f32])) {
+    pub fn process(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        mut effect: impl FnMut(&mut [f32], &mut [f32]),
+    ) {
         let n = l.len().min(r.len());
         let k = self.factor.times();
         let mut done = 0;
@@ -337,7 +342,9 @@ mod tests {
     use std::f64::consts::PI;
 
     fn sine(freq: f64, sr: f64, n: usize, amp: f64) -> Vec<f32> {
-        (0..n).map(|i| (amp * (2.0 * PI * freq * i as f64 / sr).sin()) as f32).collect()
+        (0..n)
+            .map(|i| (amp * (2.0 * PI * freq * i as f64 / sr).sin()) as f32)
+            .collect()
     }
 
     /// The level of `freq` in `x` (a single-bin DFT with a Hann window).

@@ -110,19 +110,28 @@ mod tests {
         // a very quiet 1 kHz sine, about 6 steps high at 16 bits: a fade or
         // a reverb tail, where 16-bit rounding is heard
         let sr = 48_000.0;
-        let x: Vec<f32> = (0..4_096).map(|i| (0.0002 * (2.0 * PI * 1_000.0 * i as f64 / sr).sin()) as f32).collect();
+        let x: Vec<f32> = (0..4_096)
+            .map(|i| (0.0002 * (2.0 * PI * 1_000.0 * i as f64 / sr).sin()) as f32)
+            .collect();
         let q = quantize(&x, 16, dither, 9);
-        x.iter().zip(&q).map(|(&a, &b)| b as f64 / 32_767.0 - a as f64).collect()
+        x.iter()
+            .zip(&q)
+            .map(|(&a, &b)| b as f64 / 32_767.0 - a as f64)
+            .collect()
     }
 
     #[test]
     fn plain_rounding_leaves_distortion_that_dither_removes() {
         let sr = 48_000.0;
         // the 3rd harmonic of the sine (3 kHz) in the error
-        let h3 = |e: &[f64]| band_power(e, sr, 2_950.0, 3_050.0) / band_power(e, sr, 100.0, 20_000.0);
+        let h3 =
+            |e: &[f64]| band_power(e, sr, 2_950.0, 3_050.0) / band_power(e, sr, 100.0, 20_000.0);
         let off = h3(&error(Dither::Off));
         let tpdf = h3(&error(Dither::Tpdf));
-        assert!(off > 10.0 * tpdf, "harmonic share: off {off:.4}, tpdf {tpdf:.4}");
+        assert!(
+            off > 10.0 * tpdf,
+            "harmonic share: off {off:.4}, tpdf {tpdf:.4}"
+        );
     }
 
     #[test]
@@ -133,14 +142,20 @@ mod tests {
         let flat = mid(&error(Dither::Tpdf));
         let shaped = mid(&error(Dither::Shaped));
         let db = 10.0 * (shaped / flat).log10();
-        assert!(db < -6.0, "shaped noise in 1.5-5 kHz is only {db:.1} dB under flat");
+        assert!(
+            db < -6.0,
+            "shaped noise in 1.5-5 kHz is only {db:.1} dB under flat"
+        );
     }
 
     #[test]
     fn values_round_and_clip_right() {
         let q = quantize(&[0.0, 1.0, -1.0, 2.0, f32::NAN, 0.5], 24, Dither::Shaped, 1);
         let max = (1 << 23) - 1;
-        assert_eq!(q, vec![0, max, -max, max, 0, (max as f64 * 0.5).round() as i32]);
+        assert_eq!(
+            q,
+            vec![0, max, -max, max, 0, (max as f64 * 0.5).round() as i32]
+        );
         // 16-bit dither stays within a step or two of the value
         let q = quantize(&[0.25; 1_000], 16, Dither::Shaped, 3);
         assert!(q.iter().all(|&v| (v - 8_192).abs() <= 6));

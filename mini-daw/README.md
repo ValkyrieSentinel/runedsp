@@ -40,7 +40,16 @@ What it does:
 - **Export**: the song, or one track, to WAV (16, 24 or 32-bit float),
   FLAC, MP3 (320 kbit/s, optional build feature) or MIDI (one MIDI track per
   track, with names and tempo). The reverb and delay ring out at the end.
-  Works from the command line without JACK, or while playing.
+  Works from the command line without JACK, or while playing. Every export
+  is measured (EBU R128 loudness and true peak) and can be brought to a
+  loudness target, such as -14 LUFS for streaming; 16-bit files get
+  noise-shaped dither.
+- **Master bus**: tracks and sends add up in 64-bit floats, then a
+  look-ahead limiter holds the true peak (the peak between samples, as a
+  DAC or an MP3 decoder rebuilds it) under a ceiling, -1 dBTP by default,
+  with 1.75 ms of look-ahead and no clipping. A loudness meter reads the
+  master the way streaming services do: momentary, short-term, integrated,
+  range and true peak.
 - **Window** (`--gui`, build feature `gui`): the same DAW drawn in a small
   window: clips to move, copy and stretch along the song, a piano roll for
   their notes, the mixer with its effects, the synth as knobs with a keyboard,
@@ -89,7 +98,10 @@ lists every synth parameter, `--tempo 128` sets the tempo, `--no-sequence`
 gives one empty track to play live, `--test-tone` uses a plain sine.
 For export: `--loops N` (passes of the song, default 1), `--bars N`,
 `--seconds N` (exact, no tail), `--no-tail`, `--bits 16|24|32` (default 24),
-`--sample-rate HZ`, `--track N|NAME`. `--help` lists everything.
+`--sample-rate HZ`, `--track N|NAME`, `--normalize LUFS` (bring the song's
+integrated loudness to that target, -40 to -5; the limiter keeps the true
+peak under the ceiling if the gain would push it over), `--dither
+shaped|tpdf|off` (for 16-bit files, default `shaped`). `--help` lists everything.
 
 ### The window
 
@@ -127,7 +139,10 @@ slots, reverb send, pan, mute, solo, a fader and a meter. Click an empty slot
 to add an EQ, compressor or delay; click a full one to set it up in the panel
 on the right (double-click a value for its default), right-click it to bypass
 or remove it. The reverb return's slot opens the shared reverb's settings. A
-thin yellow line under a compressor shows how much it is turning down.
+thin yellow line under a compressor shows how much it is turning down. Right of
+the master, the loudness column shows the short-term loudness in large
+figures (green near -14 LUFS, red above -13), the integrated loudness, range
+and true peak, how much the limiter is holding back, and its ceiling to drag.
 
 The synth page shows the selected track's built-in synth as knobs, grouped as
 the sound flows: oscillator, filter, drive, envelope, LFO, chorus, reverb and
@@ -215,12 +230,15 @@ While it runs on JACK, type a command and press Enter:
 | `fx 2 1 preset fuzz` / `fx 2 1 save my fuzz` | load an effect preset into slot 1 / save slot 1's effect as a preset |
 | `fx presets` / `fx presets tape` | the effect presets: built-in ones and yours (`~/.config/mini-daw/fx-presets`) |
 | `meter` | peak levels since the last look |
+| `loudness` / `loudness reset` | the master's loudness (momentary, short-term, integrated LUFS, range, true peak) / measure from now |
+| `limiter` / `limiter -1` | the limiter's ceiling and how much it held back / set the ceiling in dBTP (-12 to 0) |
 | `save-project song.daw` | save the song with the mixer and every sound |
 | `rec` | record what you play into the selected track (starts playback if stopped) |
 | `rec stop` / `rec stop 1/16` | keep the take as a clip on the track / with notes moved to a 1/16 grid (keeps their lengths) |
 | `rec cancel` | drop the take |
 | `export song.wav` | export the song as it is now: `.wav`, `.flac`, `.mp3` or `.mid`; playback goes on |
 | `export bass.mid bass loops 4` | only one track, four passes; also `bars 8`, `bits 16`, `notail` |
+| `export song.wav normalize -14` | export at -14 LUFS integrated; also `dither tpdf` or `dither off` |
 | `set cutoff 800` | change a synth parameter on the selected track (`set filter_type ladder`) |
 | `params` | the selected track's parameters |
 | `preset pad` / `presets` | load a preset / list the built-in and saved ones |
@@ -243,6 +261,7 @@ A project file is plain text too:
 # mini-daw project
 tempo = 120
 master = -3
+limiter.ceiling = -1          # the master limiter's true-peak ceiling, dBTP
 reverb.return = -2            # the shared reverb's return level
 reverb.decay = 2.5            # decay, predelay, damp, lowcut, width
 master.fx1 = eq               # insert effects on the master, fx1 to fx4
@@ -354,6 +373,7 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | --- | --- |
 | `src/engine.rs` | audio-thread loop: commands in, events, graph, clock |
 | `src/graph.rs` | `Node` trait, tracks, mixing into the master, test tone |
+| `src/dsp/` | building blocks: limiter, loudness meter, true peak, oversampling, dither, denormals |
 | `src/mixer.rs` | channel strips shared lock-free: volume, pan, mute, solo, sends, meters |
 | `src/fx/mod.rs` | insert slots, the EQ, compressor and delay, the shared reverb, and their lock-free settings |
 | `src/fx/drive.rs`, `modulation.rs`, `motion.rs` | drive and bitcrusher; chorus, flanger and phaser; auto filter, tremolo and tape |
@@ -410,6 +430,30 @@ writes them; the audio thread checks the counter once per block and pushes
 the values into the engine only when something changed. The Zig engine
 renders in 8-frame vectors, so a note lands at the start of the next vector
 (at most 7 samples, under 0.2 ms, late), whatever the block size.
+
+The master limiter and loudness meter run on the audio thread too: their
+buffers are allocated when the graph is built, the ceiling comes in through
+an atomic, and the meter publishes its readings through atomics a few times
+a second. Every audio thread (JACK's and export's) flushes denormals to zero,
+so a fading reverb tail does not slow the CPU down.
+
+## Sound quality
+
+- **Summing**: tracks, sends and the reverb return add up in 64-bit floats;
+  the master turns to 32-bit only after that.
+- **Limiter** (`src/dsp/limiter.rs`): true-peak detection with 4x
+  interpolation, 1.5 ms look-ahead, a smooth gain curve and an 80 ms release.
+  The output stays at or under the ceiling, also between samples. Export
+  removes the look-ahead delay, so files start on the beat.
+- **Loudness** (`src/dsp/loudness.rs`): ITU-R BS.1770-4 / EBU R128 with
+  K-weighting and gating; momentary 400 ms, short-term 3 s, integrated,
+  loudness range and true peak. Checked against tones of known loudness at
+  44.1, 48 and 96 kHz to 0.1 LU.
+- **Oversampling** (`src/dsp/oversample.rs`): 2x and 4x with half-band
+  filters, flat to 0.1 dB up to 18 kHz, for effects that bend the waveform
+  (saturation, distortion) so they do not alias.
+- **Dither** (`src/dsp/dither.rs`): TPDF, or TPDF with noise shaping that
+  moves the noise out of 1.5 to 5 kHz, where the ear hears it most.
 
 ## Tests
 

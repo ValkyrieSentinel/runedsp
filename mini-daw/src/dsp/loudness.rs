@@ -96,7 +96,11 @@ fn k_weighting(sr: f64) -> [Biquad; 2] {
 /// Mean square (summed over channels) to LUFS.
 #[inline]
 fn to_lufs(power: f64) -> f64 {
-    if power > 0.0 { -0.691 + 10.0 * power.log10() } else { f64::NEG_INFINITY }
+    if power > 0.0 {
+        -0.691 + 10.0 * power.log10()
+    } else {
+        f64::NEG_INFINITY
+    }
 }
 
 #[cfg(test)]
@@ -129,7 +133,7 @@ impl Histogram {
     }
 
     fn bin(lufs: f64) -> Option<usize> {
-        if !(lufs >= ABS_GATE) {
+        if lufs.is_nan() || lufs < ABS_GATE {
             return None;
         }
         Some((((lufs - ABS_GATE) / BIN) as usize).min(BINS - 1))
@@ -288,7 +292,10 @@ impl Meter {
     pub fn process(&mut self, l: &[f32], r: &[f32]) {
         for (&a, &b) in l.iter().zip(r) {
             let (a, b) = (finite(a), finite(b));
-            self.true_peak = self.true_peak.max(self.tp[0].push(a)).max(self.tp[1].push(b));
+            self.true_peak = self
+                .true_peak
+                .max(self.tp[0].push(a))
+                .max(self.tp[1].push(b));
             let [[sa, ha], [sb, hb]] = &mut self.filters;
             let wa = ha.run(sa.run(a as f64));
             let wb = hb.run(sb.run(b as f64));
@@ -321,7 +328,9 @@ impl Meter {
         if self.steps < n as u64 {
             return None;
         }
-        let sum: f64 = (1..=n).map(|k| self.ring[(self.ring_pos + STEPS_SHORT - k) % STEPS_SHORT]).sum();
+        let sum: f64 = (1..=n)
+            .map(|k| self.ring[(self.ring_pos + STEPS_SHORT - k) % STEPS_SHORT])
+            .sum();
         Some(sum / n as f64)
     }
 
@@ -329,7 +338,10 @@ impl Meter {
         // under -100 LUFS reads as nothing (a meter's "-inf")
         let finite = |x: f64| (x > -100.0).then_some(x);
         Reading {
-            momentary: self.mean_of_last(STEPS_MOMENTARY).map(to_lufs).and_then(finite),
+            momentary: self
+                .mean_of_last(STEPS_MOMENTARY)
+                .map(to_lufs)
+                .and_then(finite),
             short_term: self.mean_of_last(STEPS_SHORT).map(to_lufs).and_then(finite),
             integrated: self.blocks.integrated(),
             range: self.shorts.range(),
@@ -385,7 +397,9 @@ impl Default for Shared {
 impl Shared {
     /// Called by the audio thread after feeding the meter.
     pub fn publish(&self, r: &Reading) {
-        let put = |a: &AtomicU32, v: Option<f64>| a.store((v.unwrap_or(f64::NAN) as f32).to_bits(), Ordering::Relaxed);
+        let put = |a: &AtomicU32, v: Option<f64>| {
+            a.store((v.unwrap_or(f64::NAN) as f32).to_bits(), Ordering::Relaxed)
+        };
         put(&self.momentary, r.momentary);
         put(&self.short_term, r.short_term);
         put(&self.integrated, r.integrated);
@@ -427,7 +441,9 @@ mod tests {
 
     fn tone(freq: f64, dbfs: f64, seconds: f64, sr: f64) -> Vec<f32> {
         let a = 10f64.powf(dbfs / 20.0);
-        (0..(seconds * sr) as usize).map(|i| (a * (2.0 * PI * freq * i as f64 / sr).sin()) as f32).collect()
+        (0..(seconds * sr) as usize)
+            .map(|i| (a * (2.0 * PI * freq * i as f64 / sr).sin()) as f32)
+            .collect()
     }
 
     fn near(a: Option<f64>, b: f64, tol: f64) -> bool {
@@ -442,7 +458,11 @@ mod tests {
             for level in [-23.0, -33.0] {
                 let x = tone(1_000.0, level, 20.0, sr);
                 let r = measure(&x, &x, sr);
-                assert!(near(r.integrated, level, 0.1), "{sr} {level}: {:?}", r.integrated);
+                assert!(
+                    near(r.integrated, level, 0.1),
+                    "{sr} {level}: {:?}",
+                    r.integrated
+                );
                 assert!(near(r.momentary, level, 0.1));
                 assert!(near(r.short_term, level, 0.1));
             }
@@ -463,7 +483,11 @@ mod tests {
         // -36 sits above the relative gate (10 LU under the ungated mean of
         // about -28.5), so both loud parts count, by mean power
         let expected = to_lufs((to_power(-36.0) + to_power(-26.0)) / 2.0);
-        assert!(near(r.integrated, expected, 0.15), "{:?} vs {expected}", r.integrated);
+        assert!(
+            near(r.integrated, expected, 0.15),
+            "{:?} vs {expected}",
+            r.integrated
+        );
 
         let mut y = tone(1_000.0, -20.0, 10.0, sr);
         y.extend(tone(1_000.0, -40.0, 10.0, sr)); // 20 LU down: gated out
@@ -491,7 +515,9 @@ mod tests {
         assert_eq!(r.true_peak_db, None);
 
         // fs/4 at 45 degrees: samples at -3 dBFS, true peak 0 dBTP
-        let x: Vec<f32> = (0..48_000).map(|i| (PI / 2.0 * i as f64 + PI / 4.0).sin() as f32).collect();
+        let x: Vec<f32> = (0..48_000)
+            .map(|i| (PI / 2.0 * i as f64 + PI / 4.0).sin() as f32)
+            .collect();
         let r = measure(&x, &x, sr);
         assert!(near(r.true_peak_db, 0.0, 0.2), "{:?}", r.true_peak_db);
     }
