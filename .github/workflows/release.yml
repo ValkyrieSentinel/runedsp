@@ -1,0 +1,144 @@
+# Builds mini-daw (with its window) and the RuneDSP CLAP plugin for Linux,
+# Windows and macOS, and attaches the archives to a GitHub release.
+#
+# Make a release: push a tag that starts with v, e.g.
+#     git tag v0.2.0 && git push origin v0.2.0
+# Running it by hand (Actions tab, "Run workflow") or from a pull request that
+# changes the release files builds the same archives as downloads of the run,
+# without making a release.
+name: Release builds
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/package.sh"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: "0.14.1"
+  # what the release turns on in mini-daw: the window, the system's sound
+  # output (no JACK needed) and MP3 export
+  FEATURES: builtin-synth,system-audio,gui,mp3
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=dev-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Linux libraries
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libjack-jackd2-dev libasound2-dev pkg-config
+
+      # Linux keeps JACK as well: it is used when a JACK server runs
+      - name: Build (Linux)
+        if: matrix.name == 'linux'
+        env:
+          ZIG_CPU: x86_64_v2
+        run: |
+          cargo build --release -p mini-daw --features "$FEATURES,jack"
+          cargo build --release -p runedsp
+
+      - name: Build (Windows)
+        if: matrix.name == 'windows'
+        shell: bash
+        env:
+          ZIG_CPU: x86_64_v2
+        run: |
+          cargo build --release -p mini-daw --no-default-features --features "$FEATURES"
+          cargo build --release -p runedsp
+
+      - name: Build (macOS, Apple Silicon and Intel)
+        if: matrix.name == 'macos'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            if [ "$t" = x86_64-apple-darwin ]; then export ZIG_CPU=x86_64_v2; else export ZIG_CPU=baseline; fi
+            cargo build --release --target "$t" -p mini-daw --no-default-features --features "$FEATURES"
+            cargo build --release --target "$t" -p runedsp
+          done
+
+      - name: Quick check
+        shell: bash
+        run: |
+          case "${{ matrix.name }}" in
+            linux)   exe=target/release/mini-daw ;;
+            windows) exe=target/release/mini-daw.exe ;;
+            macos)   exe=target/aarch64-apple-darwin/release/mini-daw ;;
+          esac
+          "$exe" --help > /dev/null
+          "$exe" --render check.wav --seconds 2
+          test -s check.wav
+
+      - name: Pack
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          file=$(scripts/package.sh ${{ matrix.name }} "$VERSION" | tail -n 1)
+          echo "ARCHIVE=$file" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mini-daw-${{ matrix.name }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    name: Attach to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

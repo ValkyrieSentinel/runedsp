@@ -1,0 +1,57 @@
+# Builds and tests mini-daw and the plugin on Linux, Windows and macOS for
+# every pull request and every push to master.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: "0.14.1"
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+            # JACK and the system output both
+            features: --features gui,system-audio,mp3
+          - name: windows
+            os: windows-latest
+            features: --no-default-features --features builtin-synth,system-audio,gui,mp3
+          - name: macos
+            os: macos-14
+            features: --no-default-features --features builtin-synth,system-audio,gui,mp3
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci
+      - name: Linux libraries
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libjack-jackd2-dev libasound2-dev pkg-config
+      - name: Build mini-daw
+        run: cargo build --release -p mini-daw ${{ matrix.features }}
+      - name: Test mini-daw
+        run: cargo test --release -p mini-daw ${{ matrix.features }}
+      - name: Build the plugin
+        run: cargo build --release -p runedsp
+      - name: Test the Zig engine
+        shell: bash
+        run: for f in zig_dsp/src/*.zig; do echo "$f"; zig test -lc "$f"; done
