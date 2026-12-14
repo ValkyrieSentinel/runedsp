@@ -269,6 +269,8 @@ struct App {
     presets: Vec<Option<String>>,
     /// The name the synth page saves the next preset under.
     preset_file: String,
+    /// The name typed to save an effect preset under.
+    fx_preset_name: String,
     /// Each track's A/B pair of sounds, made the first time it is used.
     ab: Vec<Option<crate::synth_params::AbBank>>,
     /// The keyboard under the synth page.
@@ -323,6 +325,7 @@ impl App {
             presets: Vec::new(),
             ab: Vec::new(),
             preset_file: String::new(),
+            fx_preset_name: String::new(),
             piano: keyboard::Piano::default(),
             dialog: None,
             reopen,

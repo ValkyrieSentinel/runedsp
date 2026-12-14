@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use crate::event::{EventBuffer, MidiEvent};
-use crate::fx::{FxChain, Reverb, ReverbControls};
+use crate::fx::{FxChain, FxClock, Reverb, ReverbControls};
 use crate::mixer::{MAX_TRACKS, Mixer, Ramp, Strip, db_to_gain};
 use crate::sequence::{Sequence, Sequencer, note_bits};
 
@@ -572,7 +572,7 @@ impl Graph {
             t.node.process(info, t.events.as_slice(), l, r);
             let strip = mixer.and_then(|m| m.track(i));
             if let Some(s) = strip {
-                t.fx.process(s.fx(), info.sample_rate, info.tempo, l, r);
+                t.fx.process_at(s.fx(), &FxClock::from(info), l, r);
             }
             let target = match strip {
                 Some(s) => s.target_gains(any_solo && !s.is_soloed()),
@@ -635,13 +635,7 @@ impl Graph {
                 master_l[j] += wet_l[j];
                 master_r[j] += wet_r[j];
             }
-            master_fx.process(
-                m.master().fx(),
-                info.sample_rate,
-                info.tempo,
-                master_l,
-                master_r,
-            );
+            master_fx.process_at(m.master().fx(), &FxClock::from(info), master_l, master_r);
         }
         let (target, master) = match mixer {
             Some(m) => (m.master().target_gains(false), Some(m.master())),

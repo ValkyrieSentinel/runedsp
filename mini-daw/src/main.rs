@@ -80,12 +80,17 @@ KEYS (JACK mode, type and press Enter):
     reverb             the reverb's settings; reverb decay 3, reverb return -2
   effects (a track is its number, its name or master; slots 1 to 4):
     fx 2               track 2's effects
-    fx 2 add eq        put an effect in the first free slot: eq, comp, delay
+    fx 2 add eq        put an effect in the first free slot: eq, comp, delay,
+                       drive, crush, chorus, flanger, phaser, autofilter,
+                       tremolo, tape (or a preset: fx 2 add warm tape)
     fx 2 1 low_gain 3  change a setting of the effect in slot 1
                        (fx 2 2 sync 1/8. : a delay in step with the song)
     fx 2 1             show that effect's settings
     fx 2 1 bypass      switch slot 1 off and on
     fx 2 1 remove      empty slot 1
+    fx 2 1 preset fuzz load an effect preset into slot 1
+    fx 2 1 save my fx  save slot 1's effect as a preset
+    fx presets         the effect presets (fx presets phaser: only those)
     meter              peak levels since the last look
     save-project F     save the song with the mixer and every sound
   recording and export:

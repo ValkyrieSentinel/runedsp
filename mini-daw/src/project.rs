@@ -1703,7 +1703,7 @@ send.reverb = off
         let base = Path::new("/");
         for bad in [
             "[track a]\nfx5 = eq",              // only four slots
-            "[track a]\nfx1 = flanger",         // no such effect
+            "[track a]\nfx1 = wobbler",         // no such effect
             "[track a]\nfx1.lowcut = 40",       // no effect in the slot yet
             "[track a]\nfx1 = eq\nfx1.colour = 2", // no such setting
             "[track a]\nfx1 = eq\nfx1.low_gain = x",

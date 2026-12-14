@@ -1,5 +1,6 @@
 //! Effects: insert slots on every track and on the master (EQ, compressor,
-//! delay), and one shared reverb that the tracks feed through their sends.
+//! delay, and the colour and movement effects in `drive`, `modulation` and
+//! `motion`), and one shared reverb that the tracks feed through their sends.
 //!
 //! Like the mixer, every effect has a control side (atomics the control
 //! thread writes and the audio thread reads once per block) and an audio
@@ -17,10 +18,25 @@ use crate::synth_params::ParamKind;
 
 use crate::synth_params::{ParamSpec, float};
 
+mod drive;
+#[cfg(test)]
+mod effect_tests;
+mod lfo;
+mod modulation;
+mod motion;
+pub mod presets;
+
+pub(crate) use lfo::FxClock;
+pub use drive::DRIVE_MODES;
+pub use lfo::{LFO_SHAPES, LFO_SYNC};
+
 /// Insert slots per track and on the master.
 pub const FX_SLOTS: usize = 4;
 /// Most parameters any effect has.
-pub const MAX_FX_PARAMS: usize = 8;
+pub const MAX_FX_PARAMS: usize = 12;
+
+/// One effect's settings as the audio thread reads them, by parameter index.
+pub(crate) type Params = [f32; MAX_FX_PARAMS];
 
 /// The kinds of insert effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,16 +48,52 @@ pub enum FxKind {
     /// Echoes, in time with the song or in milliseconds, optionally
     /// bouncing between left and right.
     Delay,
+    /// Saturation and distortion: tape, tube, hard clip or wavefolder.
+    Drive,
+    /// Bitcrusher: fewer bits and a lower sample rate.
+    Crush,
+    /// A few slowly moving copies of the sound, for width and shimmer.
+    Chorus,
+    /// A very short moving echo with feedback: the jet sweep.
+    Flanger,
+    /// Moving notches from a chain of allpass filters.
+    Phaser,
+    /// A filter that sweeps in time with the song, or follows the level.
+    AutoFilter,
+    /// Volume, or left-right position, pulsing in time with the song.
+    Tremolo,
+    /// Old tape: slow wow, fast flutter, soft saturation, dull top, hiss.
+    Tape,
 }
 
 impl FxKind {
-    pub const ALL: &'static [FxKind] = &[FxKind::Eq, FxKind::Compressor, FxKind::Delay];
+    pub const ALL: &'static [FxKind] = &[
+        FxKind::Eq,
+        FxKind::Compressor,
+        FxKind::Delay,
+        FxKind::Drive,
+        FxKind::Crush,
+        FxKind::Chorus,
+        FxKind::Flanger,
+        FxKind::Phaser,
+        FxKind::AutoFilter,
+        FxKind::Tremolo,
+        FxKind::Tape,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             FxKind::Eq => "eq",
             FxKind::Compressor => "comp",
             FxKind::Delay => "delay",
+            FxKind::Drive => "drive",
+            FxKind::Crush => "crush",
+            FxKind::Chorus => "chorus",
+            FxKind::Flanger => "flanger",
+            FxKind::Phaser => "phaser",
+            FxKind::AutoFilter => "autofilter",
+            FxKind::Tremolo => "tremolo",
+            FxKind::Tape => "tape",
         }
     }
 
@@ -50,6 +102,14 @@ impl FxKind {
             FxKind::Eq => "EQ",
             FxKind::Compressor => "Compressor",
             FxKind::Delay => "Delay",
+            FxKind::Drive => "Drive",
+            FxKind::Crush => "Bitcrusher",
+            FxKind::Chorus => "Chorus",
+            FxKind::Flanger => "Flanger",
+            FxKind::Phaser => "Phaser",
+            FxKind::AutoFilter => "Auto Filter",
+            FxKind::Tremolo => "Tremolo",
+            FxKind::Tape => "Tape",
         }
     }
 
@@ -58,13 +118,31 @@ impl FxKind {
             FxKind::Eq => EQ_PARAMS,
             FxKind::Compressor => COMP_PARAMS,
             FxKind::Delay => DELAY_PARAMS,
+            FxKind::Drive => drive::DRIVE_PARAMS,
+            FxKind::Crush => drive::CRUSH_PARAMS,
+            FxKind::Chorus => modulation::CHORUS_PARAMS,
+            FxKind::Flanger => modulation::FLANGER_PARAMS,
+            FxKind::Phaser => modulation::PHASER_PARAMS,
+            FxKind::AutoFilter => motion::AUTOFILTER_PARAMS,
+            FxKind::Tremolo => motion::TREMOLO_PARAMS,
+            FxKind::Tape => motion::TAPE_PARAMS,
         }
     }
 
-    /// By id, case-insensitive (`compressor` works too).
+    /// By id, case-insensitive. A few other names work too: `compressor`,
+    /// `saturation`, `distortion`, `bitcrusher`, `filter`, `autopan`.
     pub fn from_id(id: &str) -> Result<FxKind, String> {
-        if id.eq_ignore_ascii_case("compressor") {
-            return Ok(FxKind::Compressor);
+        const OTHER_NAMES: &[(&str, FxKind)] = &[
+            ("compressor", FxKind::Compressor),
+            ("saturation", FxKind::Drive),
+            ("distortion", FxKind::Drive),
+            ("bitcrusher", FxKind::Crush),
+            ("filter", FxKind::AutoFilter),
+            ("auto-filter", FxKind::AutoFilter),
+            ("autopan", FxKind::Tremolo),
+        ];
+        if let Some((_, k)) = OTHER_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(id)) {
+            return Ok(*k);
         }
         Self::ALL
             .iter()
@@ -77,20 +155,11 @@ impl FxKind {
     }
 
     fn code(self) -> u32 {
-        match self {
-            FxKind::Eq => 1,
-            FxKind::Compressor => 2,
-            FxKind::Delay => 3,
-        }
+        Self::ALL.iter().position(|k| *k == self).map_or(0, |i| i as u32 + 1)
     }
 
     fn from_code(code: u32) -> Option<FxKind> {
-        match code {
-            1 => Some(FxKind::Eq),
-            2 => Some(FxKind::Compressor),
-            3 => Some(FxKind::Delay),
-            _ => None,
-        }
+        Self::ALL.get((code as usize).checked_sub(1)?).copied()
     }
 }
 
@@ -369,6 +438,12 @@ impl Biquad {
         self.set((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
     }
 
+    fn lowpass(&mut self, fs: f64, f: f64, q: f64) {
+        let (c, s) = Self::omega(fs, f);
+        let alpha = s / (2.0 * q);
+        self.set((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
+    }
+
     fn peak(&mut self, fs: f64, f: f64, db: f64, q: f64) {
         let a = 10f64.powf(db / 40.0);
         let (c, s) = Self::omega(fs, f);
@@ -430,6 +505,11 @@ const SMOOTH_SECONDS: f32 = 0.03;
 /// Filter coefficients are updated this often while a parameter glides.
 const SUB_BLOCK: usize = 32;
 
+/// The EQ's eight settings out of a slot's parameters.
+fn eq_part(p: &Params) -> [f32; 8] {
+    std::array::from_fn(|i| p[i])
+}
+
 /// The four-band EQ.
 #[derive(Default)]
 struct Eq {
@@ -439,8 +519,8 @@ struct Eq {
 }
 
 impl Eq {
-    fn reset(&mut self, fs: f64, target: &[f32; 8]) {
-        self.cur = *target;
+    fn reset(&mut self, fs: f64, target: &Params) {
+        self.cur = eq_part(target);
         self.settled = true;
         for b in &mut self.bands {
             b.clear();
@@ -456,7 +536,8 @@ impl Eq {
         self.bands[3].shelf(fs, p[6], p[7], true);
     }
 
-    fn process(&mut self, fs: f64, target: &[f32; 8], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, fs: f64, target: &Params, l: &mut [f32], r: &mut [f32]) {
+        let target = &eq_part(target);
         if self.cur != *target {
             self.settled = false;
         }
@@ -515,7 +596,7 @@ struct Compressor {
 }
 
 impl Compressor {
-    fn reset(&mut self, p: &[f32; 8]) {
+    fn reset(&mut self, p: &Params) {
         self.reduction = 0.0;
         self.makeup = db_to_lin(p[5]);
         self.mix = p[6];
@@ -535,7 +616,7 @@ impl Compressor {
     }
 
     /// Returns the most gain reduction in the block, in dB.
-    fn process(&mut self, fs: f64, p: &[f32; 8], l: &mut [f32], r: &mut [f32]) -> f32 {
+    fn process(&mut self, fs: f64, p: &Params, l: &mut [f32], r: &mut [f32]) -> f32 {
         let fs = fs as f32;
         let (threshold, ratio, knee) = (p[0], p[1].max(1.0), p[4]);
         let attack = 1.0 - (-1.0 / (p[2].max(0.05) * 0.001 * fs)).exp();
@@ -596,7 +677,7 @@ impl Delay {
         }
     }
 
-    fn target_samples(p: &[f32; 8], fs: f64, tempo: f64) -> f32 {
+    fn target_samples(p: &Params, fs: f64, tempo: f64) -> f32 {
         let sync = (p[0] as usize).min(SYNC_BEATS.len() - 1);
         let seconds = if sync == 0 || tempo <= 0.0 {
             p[1] as f64 * 0.001
@@ -606,7 +687,7 @@ impl Delay {
         (seconds * fs) as f32
     }
 
-    fn reset(&mut self, fs: f64, tempo: f64, p: &[f32; 8]) {
+    fn reset(&mut self, fs: f64, tempo: f64, p: &Params) {
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);
         self.pos = 0;
@@ -617,7 +698,7 @@ impl Delay {
         self.lowcut_hz = 0.0;
     }
 
-    fn process(&mut self, fs: f64, tempo: f64, p: &[f32; 8], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, fs: f64, tempo: f64, p: &Params, l: &mut [f32], r: &mut [f32]) {
         let len = self.buf_l.len();
         let target = Self::target_samples(p, fs, tempo).clamp(1.0, (len - 3) as f32);
         let glide = 1.0 - (-1.0 / (0.05 * fs as f32)).exp();
@@ -673,10 +754,18 @@ struct SlotDsp {
     mix: f32,
     /// The settings used last block. An effect fading out after its slot
     /// changed keeps these: the slot's settings belong to the next effect.
-    last: [f32; 8],
+    last: Params,
     eq: Eq,
     comp: Compressor,
     delay: Delay,
+    drive: drive::Drive,
+    crush: drive::Crush,
+    /// The chorus or the flanger (one runs at a time).
+    mod_delay: modulation::ModDelay,
+    phaser: modulation::Phaser,
+    filter: motion::AutoFilter,
+    tremolo: motion::Tremolo,
+    tape: motion::Tape,
 }
 
 /// One track's or the master's insert slots, on the audio thread. Every
@@ -694,20 +783,36 @@ impl FxChain {
             slots: std::array::from_fn(|_| SlotDsp {
                 kind: None,
                 mix: 0.0,
-                last: [0.0; 8],
+                last: [0.0; MAX_FX_PARAMS],
                 eq: Eq::default(),
                 comp: Compressor::default(),
                 delay: Delay::new(),
+                drive: drive::Drive::new(),
+                crush: drive::Crush::new(),
+                mod_delay: modulation::ModDelay::new(),
+                phaser: modulation::Phaser::new(),
+                filter: motion::AutoFilter::new(),
+                tremolo: motion::Tremolo::new(),
+                tape: motion::Tape::new(),
             }),
             dry_l: vec![0.0; max_frames],
             dry_r: vec![0.0; max_frames],
         }
     }
 
+    #[cfg(test)]
+    /// Runs the slots over the block with the song stopped: `tempo` (BPM)
+    /// times synced effects, which run on by themselves.
+    pub fn process(&mut self, controls: &FxChainControls, fs: f64, tempo: f64, l: &mut [f32], r: &mut [f32]) {
+        self.process_at(controls, &FxClock::free(fs, tempo), l, r);
+    }
+
     /// Runs the slots in order over the block, in place. Switching an effect
     /// on, off or to another kind crossfades across the block, so it never
-    /// clicks. `tempo` (BPM) times a synced delay.
-    pub fn process(&mut self, controls: &FxChainControls, fs: f64, tempo: f64, l: &mut [f32], r: &mut [f32]) {
+    /// clicks. The clock times a synced delay and lines synced LFOs up with
+    /// the bar.
+    pub fn process_at(&mut self, controls: &FxChainControls, clock: &FxClock, l: &mut [f32], r: &mut [f32]) {
+        let (fs, tempo) = (clock.fs, clock.tempo);
         let n = l.len().min(r.len()).min(self.dry_l.len());
         let (l, r) = (&mut l[..n], &mut r[..n]);
         for (dsp, ctl) in self.slots.iter_mut().zip(&controls.slots) {
@@ -720,6 +825,14 @@ impl FxChain {
                     Some(FxKind::Eq) => dsp.eq.reset(fs, &p),
                     Some(FxKind::Compressor) => dsp.comp.reset(&p),
                     Some(FxKind::Delay) => dsp.delay.reset(fs, tempo, &p),
+                    Some(FxKind::Drive) => dsp.drive.reset(&p),
+                    Some(FxKind::Crush) => dsp.crush.reset(&p),
+                    Some(FxKind::Chorus) => dsp.mod_delay.reset_chorus(fs, &p),
+                    Some(FxKind::Flanger) => dsp.mod_delay.reset_flanger(fs, &p),
+                    Some(FxKind::Phaser) => dsp.phaser.reset(&p),
+                    Some(FxKind::AutoFilter) => dsp.filter.reset(&p),
+                    Some(FxKind::Tremolo) => dsp.tremolo.reset(),
+                    Some(FxKind::Tape) => dsp.tape.reset(&p),
                     None => {}
                 }
             }
@@ -748,6 +861,14 @@ impl FxChain {
                     }
                 }
                 FxKind::Delay => dsp.delay.process(fs, tempo, &p, l, r),
+                FxKind::Drive => dsp.drive.process(fs, &p, l, r),
+                FxKind::Crush => dsp.crush.process(fs, &p, l, r),
+                FxKind::Chorus => dsp.mod_delay.process_chorus(clock, &p, l, r),
+                FxKind::Flanger => dsp.mod_delay.process_flanger(clock, &p, l, r),
+                FxKind::Phaser => dsp.phaser.process(clock, &p, l, r),
+                FxKind::AutoFilter => dsp.filter.process(clock, &p, l, r),
+                FxKind::Tremolo => dsp.tremolo.process(clock, &p, l, r),
+                FxKind::Tape => dsp.tape.process(clock, &p, l, r),
             }
             if fading {
                 let step = (target - dsp.mix) / n.max(1) as f32;
@@ -1005,7 +1126,9 @@ mod tests {
 
     #[test]
     fn rejects_unknown_effects_and_parameters() {
-        assert!(FxKind::from_id("chorus").is_err());
+        assert!(FxKind::from_id("wobbler").is_err());
+        assert_eq!(FxKind::from_id("distortion"), Ok(FxKind::Drive));
+        assert_eq!(FxKind::from_id("AutoFilter"), Ok(FxKind::AutoFilter));
         assert_eq!(FxKind::from_id("compressor"), Ok(FxKind::Compressor));
         assert_eq!(FxKind::from_id("delay"), Ok(FxKind::Delay));
         assert_eq!(FxKind::from_id("EQ"), Ok(FxKind::Eq));
