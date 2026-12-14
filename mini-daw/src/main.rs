@@ -6,8 +6,13 @@
 //!     mini-daw --midi song.mid --connect --play
 //! A saved project:
 //!     mini-daw --project song.daw --play
+//! The window (a build with --features gui opens it with no options at all):
+//!     mini-daw --gui
 //! Export to a file, no JACK needed (WAV, FLAC, MP3 or MIDI):
 //!     mini-daw --render song.wav --render song.mid --loops 2
+
+#[cfg(all(feature = "gui", not(any(feature = "jack", feature = "system-audio"))))]
+compile_error!("the window needs a sound output: build with jack or system-audio too");
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +22,8 @@ use mini_daw::engine::{Engine, EngineHandle};
 use mini_daw::export::{self, Length, Settings};
 #[cfg(feature = "jack")]
 use mini_daw::jack_backend;
+#[cfg(feature = "system-audio")]
+use mini_daw::system_audio;
 use mini_daw::project::{self, ClipSpec, InstrumentSpec, ProjectSpec, Session, TrackSpec};
 use mini_daw::synth_params::CC_MAP;
 use mini_daw::recovery;
@@ -30,7 +37,8 @@ static ALLOC: mini_daw::rt::CountingAlloc = mini_daw::rt::CountingAlloc;
 const USAGE: &str = "\
 mini-daw: a small DAW around RuneDSP. Tracks, each with an instrument (RuneDSP
 built in, or a CLAP plugin) and a looped MIDI clip, go through a mixer to
-JACK (or to a file). A MIDI keyboard plays the selected track live.
+JACK or the system's sound output (or to a file). A MIDI keyboard plays the
+selected track live. With no options at all, a build with the window opens it.
 
 USAGE:
     mini-daw [OPTIONS]
@@ -63,6 +71,11 @@ RUNNING:
                         \"Real-time setup\" in the README)
     --gui               Open the window instead of typing commands
                         (needs a build with --features gui)
+    --audio jack|system Where the sound goes: a JACK server, or the system's
+                        own output (WASAPI, Core Audio, ALSA). By default JACK
+                        when its server runs, else the system output
+    --device NAME       System output: the device whose name contains NAME
+    --list-devices      List the system's sound outputs and exit
 
 EXPORT (no JACK needed; give --render more than once for several files):
     --render FILE       Export the song: FILE.wav, .flac, .mp3 or .mid
@@ -157,6 +170,18 @@ struct Options {
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     gui: bool,
     sample_rate: u32,
+    #[cfg_attr(not(any(feature = "jack", feature = "system-audio")), allow(dead_code))]
+    audio: Option<Backend>,
+    #[cfg_attr(not(feature = "system-audio"), allow(dead_code))]
+    device: Option<String>,
+    list_devices: bool,
+}
+
+/// Where the live sound goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Backend {
+    Jack,
+    System,
 }
 
 fn number(v: String, name: &str) -> Result<f64, String> {
@@ -192,7 +217,15 @@ fn parse_args() -> Result<Options, String> {
         no_tail: false,
         gui: false,
         sample_rate: 48_000,
+        audio: None,
+        device: None,
+        list_devices: false,
     };
+    // started with nothing (a double click): open the window and make sound
+    if std::env::args().len() <= 1 && cfg!(feature = "gui") {
+        o.gui = true;
+        o.connect = true;
+    }
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -207,7 +240,7 @@ fn parse_args() -> Result<Options, String> {
             "--preset" => {
                 let p = value("--preset")?;
                 use mini_daw::project::{preset_path, presets_dir};
-                let saved = !p.contains('/') && !Path::new(&p).exists() && preset_path(&presets_dir(), &p).exists();
+                let saved = !p.contains(['/', '\\']) && !Path::new(&p).exists() && preset_path(&presets_dir(), &p).exists();
                 o.preset = Some(if mini_daw::synth_params::builtin_preset(&p).is_some() || saved {
                     p
                 } else {
@@ -244,6 +277,18 @@ fn parse_args() -> Result<Options, String> {
                 }
                 o.gui = true;
             }
+            "--audio" => {
+                o.audio = Some(match value("--audio")?.as_str() {
+                    "jack" if cfg!(feature = "jack") => Backend::Jack,
+                    "system" if cfg!(feature = "system-audio") => Backend::System,
+                    "jack" | "system" => {
+                        return Err("this build has no such sound output, see --help".into());
+                    }
+                    _ => return Err("--audio needs jack or system".into()),
+                })
+            }
+            "--device" => o.device = Some(value("--device")?),
+            "--list-devices" => o.list_devices = true,
             "--sample-rate" => {
                 o.sample_rate = value("--sample-rate")?
                     .parse()
@@ -330,7 +375,7 @@ fn project_spec(o: &Options) -> Result<ProjectSpec, String> {
     Ok(spec)
 }
 
-#[cfg_attr(not(feature = "jack"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "jack", feature = "system-audio")), allow(dead_code))]
 fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<(Engine, EngineHandle, Session), String> {
     let (graph, session) = project::build(spec, sample_rate, max_frames)?;
     for w in &session.warnings {
@@ -400,17 +445,77 @@ fn print_console(con: &Console) {
     }
 }
 
-#[cfg(feature = "jack")]
-fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
+/// The live sound, from whichever output is in use.
+#[cfg(any(feature = "jack", feature = "system-audio"))]
+enum Audio {
+    #[cfg(feature = "jack")]
+    Jack(jack_backend::RunningJack),
+    #[cfg(feature = "system-audio")]
+    System(system_audio::Running),
+}
+
+#[cfg(any(feature = "jack", feature = "system-audio"))]
+impl Audio {
+    fn stop(self) -> Result<(), String> {
+        match self {
+            #[cfg(feature = "jack")]
+            Audio::Jack(r) => r.stop(),
+            #[cfg(feature = "system-audio")]
+            Audio::System(r) => r.stop(),
+        }
+    }
+}
+
+/// An output opened but not started yet: the engine is built for its rate.
+#[cfg(any(feature = "jack", feature = "system-audio"))]
+enum Opened {
+    #[cfg(feature = "jack")]
+    Jack(jack::Client),
+    #[cfg(feature = "system-audio")]
+    System(system_audio::Output),
+}
+
+/// Opens the sound output the options ask for. Without --audio, JACK when its
+/// server runs, otherwise the system output. Returns it with its sample rate
+/// and the longest block the engine must be ready for.
+#[cfg(any(feature = "jack", feature = "system-audio"))]
+fn open_audio(o: &Options) -> Result<(Opened, u32, usize), String> {
+    #[cfg(feature = "jack")]
+    if o.audio != Some(Backend::System) {
+        match jack_backend::open() {
+            Ok((client, sr, bs)) => {
+                println!("JACK: {sr} Hz, {bs} frames per block");
+                return Ok((Opened::Jack(client), sr, bs.max(1)));
+            }
+            Err(e) if o.audio == Some(Backend::Jack) || !cfg!(feature = "system-audio") => return Err(e),
+            Err(_) => println!("no JACK server running, using the system's sound output"),
+        }
+    }
+    #[cfg(feature = "system-audio")]
+    {
+        let out = system_audio::Output::open(o.device.as_deref())?;
+        let sr = out.sample_rate();
+        let block = out.block().map_or(1024, |b| b as usize).clamp(64, system_audio::MAX_BLOCK);
+        match out.block() {
+            Some(b) => println!("sound output: {} ({sr} Hz, {b} frames per block)", out.name()),
+            None => println!("sound output: {} ({sr} Hz)", out.name()),
+        }
+        Ok((Opened::System(out), sr, block))
+    }
+    #[cfg(not(feature = "system-audio"))]
+    unreachable!()
+}
+
+#[cfg(any(feature = "jack", feature = "system-audio"))]
+fn run_live(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let (client, sr, buffer_size) = jack_backend::open()?;
-    println!("JACK: {sr} Hz, {buffer_size} frames per block");
-    let (engine, handle, session) = build(spec, sr as f64, buffer_size.max(1))?;
+    let (opened, sr, max_frames) = open_audio(o)?;
+    let (engine, handle, session) = build(spec, sr as f64, max_frames)?;
     let dir = match &o.project {
         Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| ".".into()),
-        None => std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        None => work_dir(),
     };
     let mut studio = control::Studio::new(sr, dir);
     studio.autosave.set_project(o.project.clone());
@@ -484,35 +589,68 @@ fn run_jack(o: &Options, spec: &ProjectSpec) -> Result<(), String> {
             stop_audio,
         })?;
         return match open {
-            Some(project) => start_again(&project, connect),
+            Some(project) => start_again(&project, connect, o),
             None => Ok(()),
         };
     }
 
     let session = run_terminal(o, session, handle, studio, quit);
     running.stop()?;
-    // plugins (in the session) must outlive the engine, which JACK held
+    // plugins (in the session) must outlive the engine, which the output held
     drop(session);
     Ok(())
 }
 
-/// Replaces this process with mini-daw's window on `project`: the window's
-/// open dialog ends up here once JACK has stopped.
+/// Where new songs, takes and exports go when no project is open: the folder
+/// mini-daw was started in, or the home folder when that is the root (a macOS
+/// app started from the Finder).
+#[cfg(any(feature = "jack", feature = "system-audio"))]
+fn work_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    if cwd.parent().is_none() {
+        project::home_dir().unwrap_or(cwd)
+    } else {
+        cwd
+    }
+}
+
+/// Starts mini-daw's window again on `project`: the window's open dialog ends
+/// up here once the sound has stopped. On Linux and macOS this process
+/// becomes the new one; on Windows a new one starts and this one ends.
 #[cfg(feature = "gui")]
-fn start_again(project: &std::path::Path, connect: bool) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
+fn start_again(project: &std::path::Path, connect: bool, o: &Options) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find mini-daw to start again: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--gui").arg("--project").arg(project);
     if connect {
         cmd.arg("--connect");
     }
-    Err(format!("cannot start mini-daw again: {}", cmd.exec()))
+    match o.audio {
+        Some(Backend::Jack) => {
+            cmd.args(["--audio", "jack"]);
+        }
+        Some(Backend::System) => {
+            cmd.args(["--audio", "system"]);
+        }
+        None => {}
+    }
+    if let Some(d) = &o.device {
+        cmd.arg("--device").arg(d);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!("cannot start mini-daw again: {}", cmd.exec()))
+    }
+    #[cfg(not(unix))]
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start mini-daw again: {e}"))
 }
 
 /// The typed-command loop: reads stdin until `q` or Ctrl-C. Hands the
-/// session back so the caller drops it only after JACK has stopped.
-#[cfg(feature = "jack")]
+/// session back so the caller drops it only after the sound has stopped.
+#[cfg(any(feature = "jack", feature = "system-audio"))]
 fn run_terminal(
     o: &Options,
     mut session: Session,
@@ -616,6 +754,17 @@ fn main() {
         if o.list_plugins {
             return list_plugins(&o);
         }
+        if o.list_devices {
+            #[cfg(feature = "system-audio")]
+            {
+                for name in system_audio::list_outputs()? {
+                    println!("{name}");
+                }
+                return Ok(());
+            }
+            #[cfg(not(feature = "system-audio"))]
+            return Err("this build only plays through JACK".into());
+        }
         if o.list_params {
             let con = Console::default();
             control::print_params(&con, None);
@@ -637,10 +786,10 @@ fn main() {
         if !o.render.is_empty() {
             return run_offline(&o, &spec);
         }
-        #[cfg(feature = "jack")]
-        return run_jack(&o, &spec);
-        #[cfg(not(feature = "jack"))]
-        Err("built without JACK support, use --render FILE.wav".into())
+        #[cfg(any(feature = "jack", feature = "system-audio"))]
+        return run_live(&o, &spec);
+        #[cfg(not(any(feature = "jack", feature = "system-audio")))]
+        Err("built without a sound output, use --render FILE.wav".into())
     })();
     if let Err(e) = result {
         eprintln!("mini-daw: {e}");

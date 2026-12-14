@@ -32,8 +32,10 @@ What it does:
 - **CLAP hosting**: instead of the built-in synth, loads a `.clap` file (any
   CLAP instrument), sends it notes and the transport, and runs it as a graph
   node.
-- **JACK output**: stereo out plus a MIDI input. The keyboard plays the
-  selected track live on top of the clips.
+- **Sound out**: through JACK (stereo out plus a MIDI input) or the
+  system's own output (WASAPI on Windows, Core Audio on macOS, ALSA on
+  Linux, build feature `system-audio`), which opens every MIDI keyboard it
+  finds. The keyboard plays the selected track live on top of the clips.
 - **Recording**: `rec` records what you play on the keyboard as a new clip
   on the selected track, from the bar you started in, optionally moved to a
   grid, and saves it as a MIDI file next to the project.
@@ -44,13 +46,42 @@ What it does:
 - **Window** (`--gui`, build feature `gui`): the same DAW drawn in a small
   window: clips to move, copy and stretch along the song, a piano roll for
   their notes, the mixer with its effects, the synth as knobs with a keyboard,
-  and dialogs to open, save and export.
+  a code page to write notes and a sound as text, and dialogs to open, save
+  and export.
+
+## Download
+
+Ready-made builds for Linux, Windows and macOS (Apple Silicon and Intel) are
+on the [releases page](https://github.com/ValkyrieSentinel/runedsp/releases):
+unpack and start `mini-daw`. They have the window, the system's sound output,
+MP3 export and the RuneDSP plugin (`runedsp.clap`). Started with no options,
+mini-daw opens the window with the demo song and plays through the system's
+output (on Linux through JACK when its server runs). Each archive has a
+README.txt with the first steps for its system.
+
+The builds are not signed by a registered developer, so the system asks once:
+
+- **Windows**: SmartScreen says the publisher is unknown: More info, then
+  Run anyway.
+- **macOS**: the first time it says the app cannot be checked. Open System
+  Settings, Privacy & Security, and click Open Anyway next to mini-daw (on
+  older macOS: right-click the app, Open, then Open).
+- **Linux**: a desktop with OpenGL and the usual X11/Wayland libraries
+  (`libxkbcommon-x11` among them); ALSA for sound, JACK if you use it.
+
+A new release is built by pushing a tag that starts with `v`
+(`git tag v0.2.0 && git push origin v0.2.0`): the `Release builds` workflow
+builds the three systems and attaches the archives to the release. Every pull
+request is built and tested on all three by the `CI` workflow.
 
 ## Build and run
 
-Building needs Zig 0.13 (for the built-in synth, the same Zig the plugin
-uses) and the JACK dev files (e.g. `libjack-jackd2-dev`). Set `ZIG=/path/zig`
-if `zig` is not on your PATH.
+Building needs Zig 0.14 (for the built-in synth, the same Zig the plugin
+uses) and, for JACK, its dev files (e.g. `libjack-jackd2-dev`); for the
+system output on Linux, the ALSA dev files (`libasound2-dev`). Set
+`ZIG=/path/zig` if `zig` is not on your PATH. Builds on your own machine use
+its CPU's newest instructions; set `ZIG_CPU=x86_64_v2` (or `baseline`) for a
+build to hand to other people.
 
 ```bash
 cargo build --release -p mini-daw
@@ -78,6 +109,13 @@ cargo build --release -p mini-daw --features mp3
 cargo build --release -p mini-daw --features gui
 ./target/release/mini-daw --project song.daw --gui
 
+# without JACK: the system's sound output, as the downloads have it
+# (on Windows and macOS: --no-default-features --features builtin-synth,system-audio,gui)
+cargo build --release -p mini-daw --features gui,system-audio
+./target/release/mini-daw --audio system --play
+./target/release/mini-daw --list-devices
+./target/release/mini-daw --device "USB" --gui
+
 # host the plugin build instead of the built-in synth, on every track
 cargo build --release -p runedsp
 ./target/release/mini-daw --plugin target/release/librunedsp.so --connect --play
@@ -89,7 +127,11 @@ lists every synth parameter, `--tempo 128` sets the tempo, `--no-sequence`
 gives one empty track to play live, `--test-tone` uses a plain sine.
 For export: `--loops N` (passes of the song, default 1), `--bars N`,
 `--seconds N` (exact, no tail), `--no-tail`, `--bits 16|24|32` (default 24),
-`--sample-rate HZ`, `--track N|NAME`. `--help` lists everything.
+`--sample-rate HZ`, `--track N|NAME`. Sound: `--audio jack|system` picks
+where it goes (by default JACK when its server runs, else the system
+output), `--device NAME` the system output, `--list-devices` lists them.
+A build with the window opens it when started with no options at all.
+`--help` lists everything.
 
 ### The window
 
@@ -119,7 +161,7 @@ top sets the clip's length. Every change is heard at once and saved as
 came from stays as it was; Ctrl+S keeps it in the song.
 
 Tab (or the switch on top) goes from page to page: arrange, piano roll,
-mixer, synth.
+mixer, synth, code.
 
 The mixer page has a column
 per track, then the reverb return and the master, each with its four effect
@@ -144,6 +186,35 @@ plays it while the synth page is open: Z S X D C V G B H N J M is the lowest
 octave shown, Q 2 W 3 E R 5 T 6 Y 7 U and I 9 O 0 P the next, and Left and
 Right move the octaves. Those letters then play notes instead of their
 shortcuts, so record with the button on top. `vel` sets how hard they play.
+
+The code page takes notes and a sound written as text:
+
+```text
+track bass          # which track (else the picked one)
+at 5                # the bar the clip starts at (else the playhead's bar)
+preset moog-bass    # start from a preset (else from the sound as it is)
+cutoff = 800        # any synth parameter, by its id
+save preset my-bass # keep the sound under a name, as on the synth page
+
+v100 c2/8 c2 eb2 r g2/2 | (c2/8 g1)x2 [c3 eb3 g3]/2 |
+```
+
+A note is its name and octave (`c4` is middle C, `eb2`, `f#3`) and its length
+after a slash: `/1` a whole bar, `/4` a quarter, `/8` an eighth, `/12` an
+eighth triplet, a dot for half as long again (`/4.`); with no length it is as
+long as the note before. `r` is a rest, `[c3 eb3 g3]` a chord (its length
+after the `]`), `( ... )x2` a repeat, `v80` how hard the next notes play (1 to
+127), `|` a bar line (a warning says if a bar isn't 4 beats) and `#` a comment.
+Mistakes are underlined, and listed under the text with their line.
+
+Ctrl+Enter (or `apply`) puts the notes in a clip and the sound in the track's
+synth. The clip replaces the clip picked on that track; with none picked, or
+with an `at` line, it goes in at that bar, over whatever was there. The notes
+are saved as `TRACK-code1.mid` next to the project, so the clip it replaced
+stays as it was. `from clip` writes the picked clip and its track's sound as
+code (one line of notes and chords at a time: a note still held when the next
+starts is cut short there; the log says how many notes changed), and `back`
+returns to the code from before.
 
 The `file` menu on the left of the transport opens, saves and exports, in
 dialogs drawn in the window: each shows a folder with its files (double-click
@@ -179,7 +250,8 @@ already. The default build leaves the window out.
 | M / S | mute / solo the selected track |
 | + / - | zoom the song in / out (Ctrl+wheel zooms around the pointer, Shift+wheel scrolls) |
 | F | follow the playhead or not |
-| Tab | next page: arrange, piano roll (the picked clip), mixer, synth |
+| Tab | next page: arrange, piano roll (the picked clip), mixer, synth, code |
+| Ctrl+Enter | on the code page: put the notes and the sound in |
 | Del / Ctrl+D / Enter | on the arrange page: delete, copy or edit the picked clip |
 | click the ruler | move there (to the beat; with Shift, exactly) |
 | / | type a command |
@@ -192,7 +264,7 @@ already. The default build leaves the window out.
 
 Double-click a fader for 0 dB, a pan slider for the centre.
 
-While it runs on JACK, type a command and press Enter:
+While it plays without the window, type a command and press Enter:
 
 | command | what |
 | --- | --- |
@@ -233,7 +305,9 @@ had there. It is saved as `TRACK-take1.mid` (then `take2`, ...) in the
 project's folder (or the current folder for a song that has no project file
 yet), and the clip points at it, so `save-project` keeps it.
 
-Connect a MIDI keyboard to `mini-daw:midi_in` in qjackctl to play along.
+On JACK, connect a MIDI keyboard to `mini-daw:midi_in` in qjackctl to play
+along. On the system output, every MIDI keyboard plugged in before mini-daw
+starts is opened by itself.
 Knobs on the keyboard move the synth through MIDI CC: 1 morph, 7 gain,
 71 resonance, 72 release, 73 attack, 74 cutoff, 91 reverb, 93 chorus.
 
@@ -342,10 +416,12 @@ feedback = 0.5
 Builds without parts:
 `--no-default-features --features jack` (no Zig needed, plugin or test tone
 only), `--no-default-features --features builtin-synth` (offline rendering
-only, no JACK). `--features mp3` adds MP3 export through LAME
+only, no JACK), `--no-default-features --features builtin-synth,system-audio`
+(no JACK at all, as on Windows and macOS). `--features mp3` adds MP3 export through LAME
 (`mp3lame-encoder`); it compiles LAME's C code, so it needs a C compiler.
 LAME is LGPL-3.0: fine to use, but if you hand out a binary built with it,
-the LGPL asks you to let people relink it with their own LAME. FLAC uses
+the LGPL asks you to let people relink it with their own LAME (the release
+builds include it; their source, this repository, makes that possible). FLAC uses
 `flacenc` (pure Rust, Apache-2.0).
 
 ## Layout
@@ -372,12 +448,14 @@ the LGPL asks you to let people relink it with their own LAME. FLAC uses
 | `src/offline.rs` | render to memory and WAV |
 | `src/export.rs` | export to WAV, FLAC, MP3 and MIDI, with the tail |
 | `src/midi_out.rs` | clips to a MIDI file |
+| `src/notation.rs` | notes and a synth sound as text: reading it, clips back to text |
 | `src/control.rs` | the typed commands, recording and export, shared by the terminal and the window |
 | `src/gui.rs` | the window (feature `gui`): transport, arrange view, command line |
 | `src/gui/mixer_page.rs` | the window's mixer page and effect settings |
 | `src/gui/synth_page.rs` | the window's synth page |
 | `src/gui/items.rs` | the clips along the arrange page's lanes |
 | `src/gui/roll.rs` | the window's piano roll |
+| `src/gui/code_page.rs` | the window's code page |
 | `src/main.rs` | command line |
 
 ## Real-time rules
