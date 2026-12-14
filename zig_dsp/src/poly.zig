@@ -1,6 +1,11 @@
 const std = @import("std");
 const engine = @import("engine.zig");
 const Reverb = @import("reverb.zig").StereoReverb;
+const DcBlocker = @import("dc_blocker.zig").DcBlocker;
+
+/// Where the synth's DC blocker sits: far below any note (the lowest piano
+/// key is 27.5 Hz), high enough to settle in a fraction of a second.
+const DC_CUTOFF_HZ: f32 = 5.0;
 
 pub const MAX_VOICES = 8;
 /// Level of each voice going into the mix (about -10 dB).
@@ -27,6 +32,11 @@ pub const PolyEngine = struct {
     master_saturation: f32,
     master_makeup_gain: f32,
     reverb: Reverb,
+    /// Takes any offset off the summed voices before the echo and the master
+    /// saturation (an asymmetric shaper leaves some on every note's start and
+    /// end; under a hard drive it was a thump and a lopsided saturation).
+    dc_l: DcBlocker,
+    dc_r: DcBlocker,
 
     voice_mode: VoiceMode,
     glide_time: f32,
@@ -55,6 +65,8 @@ pub const PolyEngine = struct {
         self.master_saturation = 1.0;
         self.master_makeup_gain = 0.85;
         self.reverb = Reverb.init();
+        self.dc_l = DcBlocker.init(DC_CUTOFF_HZ, sample_rate);
+        self.dc_r = DcBlocker.init(DC_CUTOFF_HZ, sample_rate);
         self.voice_mode = .poly;
         self.glide_time = 0.0;
         self.last_freq = 0.0;
@@ -359,7 +371,9 @@ pub const PolyEngine = struct {
         // bounded by the same tanh and the output never passes
         // +/- master_makeup_gain.
         inline for (0..VECTOR_SIZE) |i| {
-            const stereo = self.reverb.process(sum_l[i] * VOICE_GAIN, sum_r[i] * VOICE_GAIN);
+            const l = self.dc_l.process(sum_l[i] * VOICE_GAIN);
+            const r = self.dc_r.process(sum_r[i] * VOICE_GAIN);
+            const stereo = self.reverb.process(l, r);
             out_interleaved[i * 2] = std.math.tanh(stereo[0] * self.master_saturation) * self.master_makeup_gain;
             out_interleaved[i * 2 + 1] = std.math.tanh(stereo[1] * self.master_saturation) * self.master_makeup_gain;
         }
@@ -539,4 +553,32 @@ test "unison, noise and LFO on everything stay finite and click-free" {
     try testing.expect(peak > 0.05 and peak <= 0.85);
     // seven copies spread across the stereo field
     try testing.expect(side > 0.01);
+}
+
+test "no offset at the output, even under a hard asymmetric drive" {
+    const synth = try newTestEngine();
+    defer testing.allocator.destroy(synth);
+    synth.setShaperDrive(12.0);
+    synth.setShaperAsymmetry(0.5);
+    synth.setCutoff(900.0);
+    synth.setMorph(8.0);
+    var buf: [VECTOR_SIZE * 2]f32 = undefined;
+    var sum: f64 = 0.0;
+    var count: usize = 0;
+    // Two seconds of bass notes, each held a beat; measure the second.
+    for (0..8) |k| {
+        synth.noteOn(@intCast(33 + (k % 4) * 5), 1.0);
+        for (0..1500) |b| {
+            if (b == 1200) synth.noteOff(@intCast(33 + (k % 4) * 5));
+            synth.processBlock(&buf);
+            if (k >= 4) {
+                var i: usize = 0;
+                while (i < buf.len) : (i += 2) sum += buf[i];
+                count += VECTOR_SIZE;
+            }
+        }
+    }
+    const mean = sum / @as(f64, @floatFromInt(count));
+    // (Without the blocker this came to about 1.2e-4.)
+    try testing.expect(@abs(mean) < 6e-5);
 }
