@@ -477,6 +477,9 @@ impl App {
         if pressed(Key::F2, Modifiers::NONE) {
             self.show_log = !self.show_log;
         }
+        if typing {
+            insert_clipboard_keys(ctx);
+        }
         if typing || self.dialog.is_some() {
             return;
         }
@@ -1444,6 +1447,26 @@ fn meter(ui: &mut egui::Ui, m: &Meter, size: Vec2) {
     if resp.hovered() {
         let text = if m.hold > FLOOR_DB { format!("peak {:.1} dB", m.hold) } else { "silent".into() };
         resp.on_hover_text(text);
+    }
+}
+
+/// Shift+Insert, Ctrl+Insert and Shift+Delete in a text box. egui-winit turns
+/// them into paste, copy and cut on Windows only, so elsewhere they are asked
+/// for here; the clipboard's text then reaches the focused text box as a
+/// paste on the next frame.
+fn insert_clipboard_keys(ctx: &egui::Context) {
+    if cfg!(target_os = "windows") {
+        return;
+    }
+    let pressed = |key: Key, m: Modifiers| ctx.input_mut(|i| i.consume_key(m, key));
+    if pressed(Key::Insert, Modifiers::SHIFT) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+    if pressed(Key::Insert, Modifiers::COMMAND) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
+    }
+    if pressed(Key::Delete, Modifiers::SHIFT) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestCut);
     }
 }
 
