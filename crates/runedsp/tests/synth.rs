@@ -79,6 +79,21 @@ fn unison_spreads_the_voice_across_the_stereo_field() {
     assert!(l.iter().chain(&r).all(|v| v.is_finite()));
 }
 
+/// Turning unison down while notes play (as when a part's code is applied
+/// again with fewer copies) once wrote past the oscillator's arrays.
+#[test]
+fn unison_turned_up_and_down_while_playing_stays_finite() {
+    let p = Arc::new(SynthParams::new());
+    let mut synth = Synth::new(SR, p.clone()).unwrap();
+    let chord: Vec<_> = [45u8, 52, 57, 60].iter().map(|&k| (0, SynthEvent::NoteOn { key: k, velocity: 0.8 })).collect();
+    render(&mut synth, &chord, 4800);
+    for n in ["5", "2", "7", "1", "3", "7", "2", "5", "1"] {
+        p.set_text("unison", n).unwrap();
+        let (l, r) = render(&mut synth, &[], 2400);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()), "unison {n}");
+    }
+}
+
 #[test]
 fn every_new_knob_at_its_extremes_stays_finite() {
     let p = Arc::new(SynthParams::new());

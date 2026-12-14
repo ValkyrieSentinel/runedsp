@@ -92,7 +92,11 @@ pub const WavetableOsc = struct {
         const n = std.math.clamp(count, 1, MAX_UNISON);
         if (n == self.unison) return;
         // New copies join where the first one is, so the wave doesn't jump.
-        for (self.unison..n) |k| self.uni_phase[k] = self.uni_phase[0];
+        // Fewer copies keep their places (a range from more down to fewer
+        // would run past the end of the arrays).
+        if (n > self.unison) {
+            for (self.unison..n) |k| self.uni_phase[k] = self.uni_phase[0];
+        }
         if (self.unison == 1) {
             for (0..n) |k| self.uni_phase[k] = self.phase[0];
         }
@@ -491,4 +495,19 @@ test "unison copies beat against each other, spread wide and stay level" {
     osc.setSpread(0.0);
     const narrow = measure(osc, &l, &r);
     try testing.expect(narrow.side < 1e-6 * narrow.mono);
+}
+
+test "unison goes down as well as up, any number of times" {
+    const osc = try testing.allocator.create(WavetableOsc);
+    defer testing.allocator.destroy(osc);
+    osc.initInto(110.0, 48000.0);
+    var l: [VECTOR_SIZE]f32 = undefined;
+    var r: [VECTOR_SIZE]f32 = undefined;
+    const counts = [_]usize{ 5, 2, 7, 1, 3, 7, 2, 5, 1, 6, 4 };
+    for (counts) |c| {
+        osc.setUnison(c);
+        try testing.expectEqual(c, osc.unison);
+        osc.process_block_stereo(&l, &r);
+        for (l, r) |a, b| try testing.expect(std.math.isFinite(a) and std.math.isFinite(b));
+    }
 }
