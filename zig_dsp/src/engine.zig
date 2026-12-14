@@ -14,6 +14,13 @@ pub const FloatVec = wavetable.FloatVec;
 const SMOOTH_SECONDS: f32 = 0.015;
 /// A stolen voice fades out over this long before it starts the new note.
 const STEAL_FADE_SECONDS: f32 = 0.003;
+/// The voice's level follows the envelope through two one-pole smoothers of
+/// this time constant: every start, stop or jump of the level is rounded off
+/// over about a millisecond (de-click), and an envelope of a few ms or
+/// longer passes as it is.
+const DECLICK_SECONDS: f32 = 0.0003;
+/// Below this the smoothed level counts as silent.
+const DECLICK_SILENT: f32 = 1.0e-5;
 /// White noise at full level is far louder than a wave; this brings the
 /// Noise knob's top to about a wave's level.
 const NOISE_GAIN: f32 = 0.5;
@@ -145,6 +152,13 @@ pub const Voice = struct {
     smooth_sample: f32,
     smooth_vector: f32,
 
+    // De-click: the level actually applied, following the envelope through
+    // two one-pole smoothers (two, so the slope is smooth too, not only the
+    // level).
+    gain_a: f32,
+    gain_b: f32,
+    declick_coef: f32,
+
     // Voice stealing: the old note fades out, then the new one starts.
     steal_pending: bool,
     steal_gain: f32,
@@ -193,6 +207,10 @@ pub const Voice = struct {
         self.drive_now = self.dst.drive;
         self.smooth_sample = 1.0 - @exp(-1.0 / (SMOOTH_SECONDS * sample_rate));
         self.smooth_vector = 1.0 - @exp(-@as(f32, VECTOR_SIZE) / (SMOOTH_SECONDS * sample_rate));
+
+        self.gain_a = 0.0;
+        self.gain_b = 0.0;
+        self.declick_coef = 1.0 - @exp(-1.0 / (DECLICK_SECONDS * sample_rate));
 
         self.steal_pending = false;
         self.steal_gain = 1.0;
@@ -460,7 +478,11 @@ pub const Voice = struct {
         self.steal_pending = false;
         self.steal_gain = 1.0;
         // The output is already silent here, so a hard reset is inaudible.
+        // The de-click level starts from silence with the new note too
+        // (left where the old note was, it would jump back in at once).
         self.env.reset();
+        self.gain_a = 0.0;
+        self.gain_b = 0.0;
         self.setFrequency(self.steal_from);
         self.glideTo(self.steal_freq);
         self.noteOn(self.steal_velocity);
@@ -560,7 +582,21 @@ pub const Voice = struct {
             }
         }
 
-        const env_vector = @as(FloatVec, env_vec);
+        // The level applied to the sound: the envelope, rounded off so a
+        // snappy attack or release, a zero-length stage or a jump never
+        // turns into a step in the wave.
+        var gain_vec: [VECTOR_SIZE]f32 = undefined;
+        inline for (0..VECTOR_SIZE) |i| {
+            self.gain_a += (env_vec[i] - self.gain_a) * self.declick_coef;
+            self.gain_b += (self.gain_a - self.gain_b) * self.declick_coef;
+            gain_vec[i] = self.gain_b;
+        }
+        if (self.env.state == .idle and self.gain_b < DECLICK_SILENT) {
+            self.gain_a = 0.0;
+            self.gain_b = 0.0;
+        }
+
+        const env_vector = @as(FloatVec, gain_vec);
         const shaped_l = self.dst.process_vector(@as(FloatVec, filt_l)) * env_vector;
         const shaped_r = if (stereo) self.dst_r.process_vector(@as(FloatVec, filt_r)) * env_vector else shaped_l;
 
@@ -579,8 +615,9 @@ pub const Voice = struct {
         }
     }
 
+    /// Silent: the envelope has ended and the de-click level has died away.
     pub fn isIdle(self: *Voice) bool {
-        return self.env.state == .idle and !self.steal_pending;
+        return self.env.state == .idle and !self.steal_pending and self.gain_b == 0.0;
     }
 };
 
@@ -609,4 +646,54 @@ test "knob changes glide on a sounding voice and jump on a silent one" {
     for (0..1200) |_| v.processBlock(&buf, &buf_r); // 200 ms
     try std.testing.expect(@abs(v.cutoff_now - 8000.0) < 10.0);
     try std.testing.expect(@abs(v.morph_now - 12.0) < 0.01);
+}
+
+/// Biggest change from one sample to the next, and the biggest change seen
+/// while the note just sounds (the wave's own steepest slope).
+fn stepsOf(v: *Voice, vectors: usize, note_on_at: usize, note_off_at: usize) [2]f32 {
+    var l: [VECTOR_SIZE]f32 = undefined;
+    var r: [VECTOR_SIZE]f32 = undefined;
+    var prev: f32 = 0.0;
+    var edge: f32 = 0.0;
+    var steady: f32 = 0.0;
+    for (0..vectors) |b| {
+        if (b == note_on_at) v.noteOn(0.1);
+        if (b == note_off_at) v.noteOff();
+        v.processBlock(&l, &r);
+        for (l) |x| {
+            const d = @abs(x - prev);
+            prev = x;
+            const near_edge = (b >= note_on_at and b < note_on_at + 12) or b >= note_off_at;
+            if (near_edge) edge = @max(edge, d) else if (b > note_on_at) steady = @max(steady, d);
+        }
+    }
+    return .{ edge, steady };
+}
+
+test "no step in the wave where a note starts or stops" {
+    const v = try std.testing.allocator.create(Voice);
+    defer std.testing.allocator.destroy(v);
+    v.initInto(48000.0);
+    v.osc.enableChorus(false);
+    v.setMorph(15.0);
+    v.setCutoff(300.0); // a low, smooth wave: any jump stands out
+    v.sub_osc.waveform = 2;
+    // Snappy: 1 ms attack and release, and the release made shorter still by
+    // a soft note (velocity 0.1 with velocity-to-release at -1: zero length).
+    v.env.setAttack(0.001);
+    v.env.setDecay(0.001);
+    v.env.setSustain(1.0);
+    v.env.setRelease(0.001);
+    v.env.setVelocityToAttack(-1.0);
+    v.env.setVelocityToRelease(-1.0);
+    v.setFrequency(55.0);
+    // Run the oscillators for a while first, so the note starts mid-wave.
+    v.osc.phase = @splat(0.3);
+    v.sub_osc.phase = 0.6;
+    const s = stepsOf(v, 600, 100, 400);
+    // No sample moves further at the note's edges than the wave itself does
+    // while it plays (before, the start and the stop were near-instant
+    // steps, several times the wave's own steepest slope).
+    try std.testing.expect(s[0] < 1.2 * s[1]);
+    try std.testing.expect(v.isIdle());
 }
