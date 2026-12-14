@@ -6,7 +6,8 @@
 
 use super::mixer_page::{normalized, short_value};
 use super::*;
-use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, ParamSpec, SynthParams, index_of};
+use crate::project;
+use crate::synth_params::{AbBank, AbSlot, BUILTIN_PRESETS, PARAMS, ParamKind, ParamSpec, SynthParams, index_of};
 
 /// The knobs, in sections. Every parameter of the synth is in exactly one.
 const SECTIONS: &[(&str, &[&str])] = &[
@@ -117,14 +118,16 @@ impl App {
             return;
         };
 
-        // presets: the built-in ones, or a file
+        let track_name = track.spec.name.clone();
+        // presets: the built-in ones, the ones saved here, or a file
         let mut load = None;
         let mut save = None;
+        let mut ab_pick = None;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("preset").color(theme::DIM));
             let current = self.presets.get(selected).cloned().flatten().unwrap_or_else(|| "—".into());
             egui::ComboBox::from_id_salt(("preset", selected))
-                .width(120.0)
+                .width(140.0)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (name, _) in BUILTIN_PRESETS {
@@ -132,33 +135,69 @@ impl App {
                             load = Some(name.to_string());
                         }
                     }
+                    let saved = project::saved_presets(&project::presets_dir());
+                    if !saved.is_empty() {
+                        ui.separator();
+                    }
+                    for name in saved {
+                        if ui.selectable_label(false, &name).clicked() {
+                            load = Some(name);
+                        }
+                    }
                 })
                 .response
-                .on_hover_text("Built-in sounds; loading one replaces every knob");
+                .on_hover_text("Built-in sounds, then the ones you saved; loading one replaces every knob");
             ui.add_space(12.0);
-            ui.label(egui::RichText::new("file").color(theme::DIM));
-            ui.add(egui::TextEdit::singleline(&mut self.preset_file).desired_width(160.0).hint_text("my.preset"));
-            let file = self.preset_file.trim().to_string();
-            let ok = !file.is_empty() && !file.contains(char::is_whitespace);
-            if ui.add_enabled(ok, egui::Button::new("open")).on_hover_text("Load the sound from this file").clicked() {
-                load = Some(file.clone());
-            }
-            if ui.add_enabled(ok, egui::Button::new("save")).on_hover_text("Save this sound to the file").clicked() {
-                save = Some(file);
+            ui.label(egui::RichText::new("save as").color(theme::DIM));
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.preset_file).desired_width(160.0).hint_text("type a name"),
+            );
+            let name = self.preset_file.trim().to_string();
+            let ok = !name.is_empty();
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let hint = if ok { "Save this sound under that name" } else { "Type a name for the sound first" };
+            if ui.add_enabled(ok, egui::Button::new("save")).on_hover_text(hint).on_disabled_hover_text(hint).clicked()
+                || (ok && enter)
+            {
+                save = Some(name);
             }
             ui.add_space(12.0);
             if ui.button("reset").on_hover_text("Every knob back to its default (the init sound)").clicked() {
                 load = Some("init".into());
             }
+            ui.add_space(12.0);
+            let active = self.ab.get(selected).and_then(Option::as_ref).map_or(AbSlot::A, |b| b.active_slot());
+            for (slot, label) in [(AbSlot::A, "A"), (AbSlot::B, "B")] {
+                let hint = "Two versions of this sound to compare; each keeps what you change in it";
+                if toggle_text(ui, label, active == slot).on_hover_text(hint).clicked() {
+                    ab_pick = Some(slot);
+                }
+            }
         });
+        if let Some(slot) = ab_pick {
+            while self.ab.len() <= selected {
+                self.ab.push(None);
+            }
+            self.ab[selected].get_or_insert_with(|| AbBank::new(&params)).select(slot, &params);
+        }
         if let Some(name) = load {
             self.run(&ctx, &format!("preset {name}"));
             if let Some(p) = self.presets.get_mut(selected) {
                 *p = Some(name);
             }
         }
-        if let Some(file) = save {
-            self.run(&ctx, &format!("save {file}"));
+        if let Some(name) = save {
+            match project::save_preset(&params, &project::presets_dir(), &name) {
+                Ok(file) => {
+                    let shown = file.file_stem().map_or(name.clone(), |s| s.to_string_lossy().into_owned());
+                    self.say(format!("saved {}'s sound as {shown} ({})", track_name, file.display()));
+                    if let Some(p) = self.presets.get_mut(selected) {
+                        *p = Some(shown);
+                    }
+                    self.preset_file.clear();
+                }
+                Err(e) => self.say(e),
+            }
         }
         ui.add_space(8.0);
 

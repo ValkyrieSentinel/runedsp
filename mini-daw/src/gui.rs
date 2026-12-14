@@ -267,8 +267,10 @@ struct App {
     fx_open: Option<FxTarget>,
     /// The preset each track last loaded, as shown on the synth page.
     presets: Vec<Option<String>>,
-    /// The file the synth page opens and saves presets with.
+    /// The name the synth page saves the next preset under.
     preset_file: String,
+    /// Each track's A/B pair of sounds, made the first time it is used.
+    ab: Vec<Option<crate::synth_params::AbBank>>,
     /// The keyboard under the synth page.
     piano: keyboard::Piano,
     /// The open dialog, if any.
@@ -319,6 +321,7 @@ impl App {
             page: Page::Arrange,
             fx_open: None,
             presets: Vec::new(),
+            ab: Vec::new(),
             preset_file: String::new(),
             piano: keyboard::Piano::default(),
             dialog: None,

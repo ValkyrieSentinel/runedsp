@@ -244,10 +244,16 @@ impl Strip {
     }
 }
 
-/// All the strips of one engine. The number of tracks is fixed when the
-/// engine is built.
+/// The most tracks a song can have; tracks added while it plays count too.
+pub const MAX_TRACKS: usize = 64;
+
+/// All the strips of one engine. Room for `MAX_TRACKS` strips is made when
+/// the engine is built, so tracks can be added while it plays without
+/// moving the strips the audio thread reads.
 pub struct Mixer {
     tracks: Vec<Strip>,
+    /// How many of `tracks` are in use.
+    count: AtomicUsize,
     master: Strip,
     reverb_return: Strip,
     reverb: ReverbControls,
@@ -262,8 +268,12 @@ impl Mixer {
         reverb_return: Strip,
         reverb: ReverbControls,
     ) -> Self {
+        let count = tracks.len();
+        let mut tracks = tracks;
+        tracks.resize_with(MAX_TRACKS.max(count), || Strip::new(0.0, 0.0));
         Self {
             tracks,
+            count: AtomicUsize::new(count),
             master,
             reverb_return,
             reverb,
@@ -288,11 +298,24 @@ impl Mixer {
     }
 
     pub fn track(&self, index: usize) -> Option<&Strip> {
-        self.tracks.get(index)
+        self.tracks().get(index)
     }
 
     pub fn tracks(&self) -> &[Strip] {
-        &self.tracks
+        &self.tracks[..self.count.load(Ordering::Acquire)]
+    }
+
+    /// Sets up the next free strip and puts it in use. Only the control
+    /// thread adds tracks. None when there is no room for another.
+    pub fn add_track(&self, volume_db: f32, pan: f32, mute: bool, solo: bool) -> Option<usize> {
+        let index = self.count.load(Ordering::Acquire);
+        let strip = self.tracks.get(index)?;
+        strip.set_volume_db(volume_db);
+        strip.set_pan(pan);
+        strip.set_mute(mute);
+        strip.set_solo(solo);
+        self.count.store(index + 1, Ordering::Release);
+        Some(index)
     }
 
     pub fn master(&self) -> &Strip {
@@ -310,7 +333,7 @@ impl Mixer {
 
     /// True if any track is soloed: then only soloed tracks are heard.
     pub fn any_solo(&self) -> bool {
-        self.tracks.iter().any(Strip::is_soloed)
+        self.tracks().iter().any(Strip::is_soloed)
     }
 }
 

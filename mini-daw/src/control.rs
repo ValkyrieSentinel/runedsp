@@ -15,7 +15,7 @@ use crate::fx::{FxChainControls, FxKind, REVERB_PARAMS};
 use crate::midi_out::{self, MidiPart};
 use crate::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
 use crate::project::{self, ClipSpec, InstrumentSpec, ItemSpec, Session, TrackSpec};
-use crate::sequence::{SeqEvent, Sequence};
+use crate::sequence::{DEMO_CLIPS, SeqEvent, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, ParamKind, SynthParams};
 
 /// Where commands write their answers. Cheap to clone; clones share the same
@@ -179,9 +179,12 @@ pub fn print_status(con: &Console, handle: &EngineHandle, session: &Session) {
     );
 }
 
-pub fn save_project(session: &Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
+pub fn save_project(session: &mut Session, mixer: &Mixer, tempo: f64, file: &Path) -> Result<(), String> {
     let file = absolute(file);
     let base = file.parent().unwrap_or(Path::new("."));
+    // clips made here (recorded, drawn, built-in kick...) have no file yet:
+    // write each next to the project so the project can point at it
+    session.keep_clips(base, tempo)?;
     let text = session.snapshot(mixer, tempo).to_text(base);
     std::fs::write(&file, text).map_err(|e| format!("cannot save {}: {e}", file.display()))
 }
@@ -199,22 +202,6 @@ pub enum Outcome {
 
 /// Handles one typed line. Everything here runs on the control thread and
 /// reaches the engine only through atomics and the command queue.
-fn kick_clip() -> Sequence {
-    Sequence::new(
-        vec![
-            SeqEvent { beat: 0.0, data: [0x90, 38, 120] },
-            SeqEvent { beat: 0.25, data: [0x80, 38, 0] },
-            SeqEvent { beat: 1.0, data: [0x90, 38, 115] },
-            SeqEvent { beat: 1.25, data: [0x80, 38, 0] },
-            SeqEvent { beat: 2.0, data: [0x90, 38, 120] },
-            SeqEvent { beat: 2.25, data: [0x80, 38, 0] },
-            SeqEvent { beat: 3.0, data: [0x90, 38, 115] },
-            SeqEvent { beat: 3.25, data: [0x80, 38, 0] },
-        ],
-        4.0,
-    )
-}
-
 pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, studio: &mut Studio) -> Outcome {
     let con = studio.console.clone();
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -229,7 +216,8 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
         }
         _ => {}
     }
-    let mixer = handle.mixer();
+    let mixer_arc = Arc::clone(handle.mixer());
+    let mixer: &Mixer = &mixer_arc;
     let tempo = handle.status().tempo();
 
     // `vol 2 -6` or `vol -6`: an optional track, then the rest
@@ -374,36 +362,49 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
             Outcome::Done
         }
         "add-track" => {
-            let name = args.first().copied().unwrap_or("kick");
-            let kind = args.get(1).copied().unwrap_or(name);
+            // `add-track NAME [CLIP]`: an empty track, or one with a built-in
+            // clip (see `clip`) and the sound that suits it
+            let Some(&name) = args.first() else {
+                say!(con, "usage: add-track NAME [CLIP]  (CLIP: {} or none)", DEMO_CLIPS.join(", "));
+                return Outcome::Done;
+            };
+            let kind = args.get(1).copied().unwrap_or("none");
             let clip = match kind {
-                "kick" => kick_clip(),
-                "bass" | "arp" | "pad" => Sequence::demo_clip(kind).unwrap_or_else(Sequence::empty),
-                _ => Sequence::empty(),
+                "none" => None,
+                k => match Sequence::demo_clip(k) {
+                    Some(c) => Some(c),
+                    None => {
+                        say!(con, "no built-in clip {k:?}: {} or none", DEMO_CLIPS.join(", "));
+                        return Outcome::Done;
+                    }
+                },
             };
-            #[cfg(feature = "builtin-synth")]
-            let (params, inst_name) = {
-                let p = Arc::new(SynthParams::new());
-                if kind == "bass" {
-                    let _ = project::load_preset(&p, "moog-bass");
-                } else if kind == "arp" {
-                    let _ = project::load_preset(&p, "pluck");
-                } else if kind == "pad" {
-                    let _ = project::load_preset(&p, "pad");
+            let mut spec = TrackSpec::new(name, InstrumentSpec::RuneDsp, ClipSpec::None);
+            spec.preset = match kind {
+                "kick" => Some("danger-kick".into()),
+                "bass" | "danger-bass" => Some("moog-bass".into()),
+                "arp" | "danger-lead" => Some("pluck".into()),
+                "pad" => Some("pad".into()),
+                _ => None,
+            };
+            let index = match session.add_track(spec, studio.sample_rate as f64, handle) {
+                Ok(i) => i,
+                Err(e) => {
+                    say!(con, "{e}");
+                    return Outcome::Done;
                 }
-                (Some(p), "RuneDSP")
             };
-            #[cfg(not(feature = "builtin-synth"))]
-            let (params, inst_name) = (None, "test tone");
-
-            let spec = TrackSpec::new(name, InstrumentSpec::RuneDsp, ClipSpec::None);
-            let idx = session.append_track(spec, inst_name, params, clip);
-            mixer.select(idx);
+            if let Some(c) = clip {
+                let len = c.length_beats();
+                session.add_item(index, ItemSpec::at(ClipSpec::Demo(kind.into()), 0.0, len), c);
+            }
+            mixer.select(index);
             let _ = send_song(session, handle);
-            say!(con, "added track {}: {name}", idx + 1);
+            say!(con, "added track {}: {name}", index + 1);
             Outcome::Done
         }
         "clip" => {
+            // `clip NAME`: a built-in clip at the start of the selected track
             let selected = mixer.selected();
             if selected >= session.tracks.len() {
                 say!(con, "no track selected, use `sel 1`");
@@ -411,26 +412,17 @@ pub fn command(line: &str, session: &mut Session, handle: &mut EngineHandle, stu
             }
             let track_name = session.tracks[selected].spec.name.clone();
             match args.first().copied() {
-                Some("kick") => {
-                    let seq = kick_clip();
-                    let item = ItemSpec::at(ClipSpec::None, 0.0, 4.0);
-                    session.clear_range(selected, 0.0, 4.0);
-                    session.add_item(selected, item, seq);
-                    let _ = send_song(session, handle);
-                    say!(con, "{track_name}: added 124 BPM D-minor kick pattern");
-                }
-                Some(demo) => {
-                    let item = ItemSpec::at(ClipSpec::Demo(demo.to_string()), 0.0, 8.0);
-                    session.clear_range(selected, 0.0, 8.0);
-                    if let Some(seq) = Sequence::demo_clip(demo) {
-                        session.add_item(selected, item, seq);
+                Some(name) => match Sequence::demo_clip(name) {
+                    Some(seq) => {
+                        let len = seq.length_beats();
+                        session.clear_range(selected, 0.0, len);
+                        session.add_item(selected, ItemSpec::at(ClipSpec::Demo(name.into()), 0.0, len), seq);
                         let _ = send_song(session, handle);
-                        say!(con, "{track_name}: clip demo:{demo}");
-                    } else {
-                        say!(con, "unknown demo clip {demo:?}");
+                        say!(con, "{track_name}: clip demo:{name}");
                     }
-                }
-                None => say!(con, "usage: clip kick  (or `clip bass` / `clip arp` / `clip pad`)"),
+                    None => say!(con, "no built-in clip {name:?}: {}", DEMO_CLIPS.join(", ")),
+                },
+                None => say!(con, "usage: clip NAME  ({})", DEMO_CLIPS.join(", ")),
             }
             Outcome::Done
         }
@@ -557,7 +549,7 @@ pub fn edit_file(dir: &Path, track: &str) -> PathBuf {
     clip_file(dir, track, "edit")
 }
 
-fn clip_file(dir: &Path, track: &str, kind: &str) -> PathBuf {
+pub(crate) fn clip_file(dir: &Path, track: &str, kind: &str) -> PathBuf {
     let name: String = track
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
@@ -879,7 +871,13 @@ pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]
 pub fn synth_command(con: &Console, session: &Session, selected: usize, cmd: &str, args: &[&str]) {
     if cmd == "presets" {
         let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|(n, _)| *n).collect();
-        say!(con, "built in: {}  (or a file: preset my.preset)", names.join(", "));
+        say!(con, "built in: {}", names.join(", "));
+        let saved = project::saved_presets(&project::presets_dir());
+        if saved.is_empty() {
+            say!(con, "saved: none yet (save my-bass)");
+        } else {
+            say!(con, "saved: {}", saved.join(", "));
+        }
         return;
     }
     let Some(track) = session.tracks.get(selected) else {
@@ -909,24 +907,24 @@ pub fn synth_command(con: &Console, session: &Session, selected: usize, cmd: &st
             say!(con, "track {name}:");
             print_params(con, Some(params));
         }
-        ("preset", [preset]) => match project::load_preset(params, preset) {
-            Ok(warnings) => {
-                for w in warnings {
-                    say!(con, "preset {preset}: {w}");
+        ("preset", [_, ..]) => {
+            let preset = args.join(" ");
+            match project::load_preset(params, &preset) {
+                Ok(warnings) => {
+                    for w in warnings {
+                        say!(con, "preset {preset}: {w}");
+                    }
+                    say!(con, "{name}: preset {preset}");
                 }
-                say!(con, "{name}: preset {preset}");
-            }
-            Err(e) => say!(con, "{e}"),
-        },
-        ("preset", _) => say!(con, "usage: preset moog-bass"),
-        ("save", [file]) => {
-            let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or("preset");
-            match std::fs::write(file, params.to_preset(stem)) {
-                Ok(()) => say!(con, "saved {name}'s sound to {file}"),
-                Err(e) => say!(con, "cannot save {file}: {e}"),
+                Err(e) => say!(con, "{e}"),
             }
         }
-        ("save", _) => say!(con, "usage: save my.preset"),
+        ("preset", _) => say!(con, "usage: preset moog-bass"),
+        ("save", [_, ..]) => match project::save_preset(params, &project::presets_dir(), &args.join(" ")) {
+            Ok(file) => say!(con, "saved {name}'s sound to {}", file.display()),
+            Err(e) => say!(con, "{e}"),
+        },
+        ("save", _) => say!(con, "usage: save my-bass"),
         _ => {}
     }
 }

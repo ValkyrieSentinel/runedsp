@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::event::{EventBuffer, MidiEvent};
 use crate::fx::{FxChain, Reverb, ReverbControls};
-use crate::mixer::{Mixer, Ramp, Strip, db_to_gain};
+use crate::mixer::{MAX_TRACKS, Mixer, Ramp, Strip, db_to_gain};
 use crate::sequence::{Sequence, Sequencer, note_bits};
 
 /// Max events per track per block (live MIDI plus the clip). Anything past
@@ -31,6 +31,10 @@ pub struct SidechainDetector {
     pub attack_ms: f32,
     pub release_ms: f32,
     env: f32,
+    /// The attack and release coefficients, and the times and sample rate
+    /// they were worked out for, so `exp` runs only when those change.
+    coeffs: (f32, f32),
+    coeffs_for: (f32, f32, f64),
 }
 
 impl SidechainDetector {
@@ -52,6 +56,8 @@ impl SidechainDetector {
                 90.0
             },
             env: 0.0,
+            coeffs: (1.0, 1.0),
+            coeffs_for: (f32::NAN, f32::NAN, f64::NAN),
         }
     }
 
@@ -65,9 +71,14 @@ impl SidechainDetector {
         if amt <= 0.0 {
             return 1.0;
         }
-        let sr = sample_rate.max(1.0) as f32;
-        let atk = 1.0 - (-1.0 / (self.attack_ms.max(0.1) * 0.001 * sr)).exp();
-        let rel = 1.0 - (-1.0 / (self.release_ms.max(1.0) * 0.001 * sr)).exp();
+        if self.coeffs_for != (self.attack_ms, self.release_ms, sample_rate) {
+            let sr = sample_rate.max(1.0) as f32;
+            let atk = 1.0 - (-1.0 / (self.attack_ms.max(0.1) * 0.001 * sr)).exp();
+            let rel = 1.0 - (-1.0 / (self.release_ms.max(1.0) * 0.001 * sr)).exp();
+            self.coeffs = (atk, rel);
+            self.coeffs_for = (self.attack_ms, self.release_ms, sample_rate);
+        }
+        let (atk, rel) = self.coeffs;
 
         let det = det_l.abs().max(det_r.abs()).min(1.0);
         let coeff = if det > self.env { atk } else { rel };
@@ -212,6 +223,29 @@ struct Track {
     live_notes: [u128; 16],
 }
 
+/// A track built off the audio thread, to add to a running engine with
+/// `EngineHandle::add_track`.
+pub struct NewTrack(Track);
+
+impl NewTrack {
+    /// Allocates everything the track needs. `max_frames` is the engine's
+    /// (`EngineHandle::max_frames`).
+    pub fn new(t: TrackSetup, max_frames: usize) -> Self {
+        Self(Track {
+            name: t.name,
+            node: t.node,
+            sequencer: Sequencer::new(t.clip),
+            events: EventBuffer::with_capacity(EVENT_CAPACITY),
+            left: vec![0.0; max_frames],
+            right: vec![0.0; max_frames],
+            ramp: Ramp::default(),
+            fx: FxChain::new(max_frames),
+            send_gain: 0.0,
+            live_notes: [0; 16],
+        })
+    }
+}
+
 pub struct Graph {
     tracks: Vec<Track>,
     strips: Vec<Strip>,
@@ -275,7 +309,7 @@ impl Graph {
     }
 
     /// Adds a track and returns its index. Not for the audio thread, and only
-    /// before the engine is built.
+    /// before the engine is built (see `NewTrack` for later).
     pub fn add_track(&mut self, t: TrackSetup) -> usize {
         assert!(self.mixer.is_none(), "tracks are added before the engine starts");
         let strip = Strip::new(t.volume_db, t.pan);
@@ -286,19 +320,32 @@ impl Graph {
         if self.tracks.is_empty() || len > self.longest_clip {
             self.longest_clip = len;
         }
-        self.tracks.push(Track {
-            name: t.name,
-            node: t.node,
-            sequencer: Sequencer::new(t.clip),
-            events: EventBuffer::with_capacity(EVENT_CAPACITY),
-            left: vec![0.0; self.max_frames],
-            right: vec![0.0; self.max_frames],
-            ramp: Ramp::default(),
-            fx: FxChain::new(self.max_frames),
-            send_gain: 0.0,
-            live_notes: [0; 16],
-        });
+        self.tracks.push(NewTrack::new(t, self.max_frames).0);
         self.tracks.len() - 1
+    }
+
+    /// Puts a track built on the control side in place, on the audio thread.
+    /// Its strip must already be in the mixer. Hands it back if there is no
+    /// room (`freeze` made room for `MAX_TRACKS` without allocating here).
+    // handed back whole on purpose: boxing it would free the box on the
+    // audio thread, which must not free memory
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn push_track(&mut self, t: NewTrack) -> Result<(), NewTrack> {
+        let mut t = t.0;
+        if self.tracks.len() == self.tracks.capacity() || t.left.len() < self.max_frames {
+            return Err(NewTrack(t));
+        }
+        if let Some(m) = &self.mixer
+            && let Some(s) = m.track(self.tracks.len())
+        {
+            let any_solo = m.any_solo();
+            let (l, r) = s.target_gains(any_solo && !s.is_soloed());
+            t.ramp = Ramp { l, r };
+            t.send_gain = send_gain(s, any_solo);
+        }
+        self.longest_clip = self.longest_clip.max(t.sequencer.sequence().length_beats());
+        self.tracks.push(t);
+        Ok(())
     }
 
     /// Sets the master fader's starting level.
@@ -363,8 +410,23 @@ impl Graph {
             return m.clone();
         }
         let strips = std::mem::take(&mut self.strips);
+        // room for tracks added while playing, so pushing one never allocates
+        self.tracks.reserve(MAX_TRACKS.saturating_sub(self.tracks.len()));
+        // a route for the mixer's sidechain controls to steer, off until used
+        if !matches!(&self.sidechain, Some(sc) if sc.target_tracks.len() == 1) {
+            self.sidechain = Some(Sidechain::new(0, vec![0]).with_params(0.0, 2.0, 90.0));
+        }
         let (master, reverb_return, reverb) = self.pending.take().expect("not frozen yet");
         let mixer = Arc::new(Mixer::new(strips, master, reverb_return, reverb));
+        // a route set before the engine started (a project's sidechain)
+        // becomes the controls' route, which from now on steer it
+        if let Some(sc) = &self.sidechain
+            && let [target] = sc.target_tracks.as_slice()
+            && sc.detector.amount > 0.0
+        {
+            let d = &sc.detector;
+            mixer.sidechain().set_route(sc.source_track, *target, d.amount, d.attack_ms, d.release_ms);
+        }
         // start at the faders' levels instead of fading in from silence
         let any_solo = mixer.any_solo();
         for (t, s) in self.tracks.iter_mut().zip(mixer.tracks()) {
@@ -464,12 +526,13 @@ impl Graph {
         if ctl.is_enabled() {
             let src = ctl.src_track();
             let dst = ctl.dst_track();
-            let need_route = match sidechain.as_ref() {
-                Some(sc) => sc.source_track != src || sc.target_tracks.as_slice() != [dst],
-                None => true,
-            };
-            if need_route {
-                *sidechain = Some(Sidechain::new(src, vec![dst]));
+            // `freeze` made a one-target route, so this changes it in place
+            // instead of allocating a new one on the audio thread
+            if let Some(sc) = sidechain.as_mut()
+                && let [target] = sc.target_tracks.as_mut_slice()
+            {
+                sc.source_track = src;
+                *target = dst;
             }
             if let Some(sc) = sidechain.as_mut() {
                 sc.detector.amount = ctl.amount();

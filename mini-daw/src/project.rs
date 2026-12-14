@@ -48,8 +48,9 @@ use std::sync::Arc;
 use crate::clap_host::{ClapInstance, ClapLibrary};
 use crate::event::MidiEvent;
 use crate::fx::{FX_SLOTS, FxChainControls, FxKind, REVERB_PARAMS};
-use crate::graph::{Graph, Node, TestTone, TrackSetup};
-use crate::mixer::{MIN_VOLUME_DB, Mixer};
+use crate::engine::EngineHandle;
+use crate::graph::{Graph, NewTrack, Node, Sidechain, TestTone, TrackSetup};
+use crate::mixer::{MAX_TRACKS, MIN_VOLUME_DB, Mixer};
 use crate::sequence::{DEMO_CLIPS, SeqEvent, Sequence};
 use crate::synth_params::{BUILTIN_PRESETS, PARAMS, SynthParams, builtin_preset};
 
@@ -194,7 +195,26 @@ pub struct ProjectSpec {
     pub reverb_return_db: f32,
     /// Reverb settings that differ from the defaults, as (id, value) text.
     pub reverb: Vec<(String, String)>,
+    /// One track ducking another (`sidechain.from = kick`, ...).
+    pub sidechain: Option<SidechainSpec>,
     pub tracks: Vec<TrackSpec>,
+}
+
+/// The sidechain route as saved: tracks by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidechainSpec {
+    pub from: String,
+    pub to: String,
+    /// How deep it ducks, 0 to 1.
+    pub amount: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+}
+
+impl SidechainSpec {
+    pub fn new(from: &str, to: &str) -> Self {
+        Self { from: from.into(), to: to.into(), amount: 0.65, attack_ms: 2.0, release_ms: 90.0 }
+    }
 }
 
 impl Default for ProjectSpec {
@@ -205,6 +225,7 @@ impl Default for ProjectSpec {
             master_fx: Default::default(),
             reverb_return_db: 0.0,
             reverb: Vec::new(),
+            sidechain: None,
             tracks: Vec::new(),
         }
     }
@@ -282,6 +303,7 @@ impl ProjectSpec {
         let mut instrument: Vec<Option<String>> = Vec::new();
         // per track: whether it uses `clip =` or `item =` lines
         let mut clip_line: Vec<Option<&str>> = Vec::new();
+        let mut sidechain: Option<SidechainSpec> = None;
 
         for (n, raw) in text.lines().enumerate() {
             let at = |msg: String| format!("line {}: {msg}", n + 1);
@@ -322,6 +344,17 @@ impl ProjectSpec {
                     }
                     "master" => p.master_db = number(value).map_err(at)? as f32,
                     "reverb.return" => p.reverb_return_db = number(value).map_err(at)? as f32,
+                    k if k.starts_with("sidechain.") => {
+                        let sc = sidechain.get_or_insert_with(|| SidechainSpec::new("", ""));
+                        match &k["sidechain.".len()..] {
+                            "from" => sc.from = value.to_string(),
+                            "to" => sc.to = value.to_string(),
+                            "amount" => sc.amount = (number(value).map_err(at)? as f32).clamp(0.0, 1.0),
+                            "attack" => sc.attack_ms = (number(value).map_err(at)? as f32).clamp(0.1, 500.0),
+                            "release" => sc.release_ms = (number(value).map_err(at)? as f32).clamp(1.0, 2000.0),
+                            other => warnings.push(at(format!("unknown sidechain setting {other:?}"))),
+                        }
+                    }
                     k if k.starts_with("reverb.") => {
                         let id = &k["reverb.".len()..];
                         match REVERB_PARAMS.iter().find(|s| s.id == id) {
@@ -342,7 +375,7 @@ impl ProjectSpec {
                 "plugin" => plugin_path[i] = Some(resolve(base, value)),
                 "plugin_id" => plugin_id[i] = Some(value.to_string()),
                 "preset" => {
-                    t.preset = Some(if builtin_preset(value).is_some() {
+                    t.preset = Some(if builtin_preset(value).is_some() || saved_preset_name(base, value) {
                         value.to_string()
                     } else {
                         resolve(base, value).to_string_lossy().into_owned()
@@ -406,6 +439,12 @@ impl ProjectSpec {
                 }
             };
         }
+        if let Some(sc) = sidechain {
+            if sc.from.is_empty() || sc.to.is_empty() {
+                return Err("the sidechain needs both `sidechain.from` and `sidechain.to`".into());
+            }
+            p.sidechain = Some(sc);
+        }
         Ok((p, warnings))
     }
 
@@ -423,6 +462,12 @@ impl ProjectSpec {
         for (id, value) in &self.reverb {
             s.push_str(&format!("reverb.{id} = {value}\n"));
         }
+        if let Some(sc) = &self.sidechain {
+            s.push_str(&format!("sidechain.from = {}\nsidechain.to = {}\n", sc.from, sc.to));
+            s.push_str(&format!("sidechain.amount = {}\n", trim_num(sc.amount as f64)));
+            s.push_str(&format!("sidechain.attack = {}\n", trim_num(sc.attack_ms as f64)));
+            s.push_str(&format!("sidechain.release = {}\n", trim_num(sc.release_ms as f64)));
+        }
         fx_text(&mut s, "master.", &self.master_fx);
         for t in &self.tracks {
             s.push_str(&format!("\n[track {}]\n", t.name));
@@ -438,7 +483,7 @@ impl ProjectSpec {
                 }
             }
             if let Some(p) = &t.preset {
-                let p = if builtin_preset(p).is_some() {
+                let p = if builtin_preset(p).is_some() || !Path::new(p).is_absolute() {
                     p.clone()
                 } else {
                     relative(base, Path::new(p))
@@ -629,6 +674,12 @@ fn trim_num(x: f64) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
+/// True for `preset = NAME` naming a saved sound rather than a file next to
+/// the project.
+fn saved_preset_name(base: &Path, value: &str) -> bool {
+    !is_path(value) && !base.join(value).exists() && preset_path(&presets_dir(), value).exists()
+}
+
 fn resolve(base: &Path, p: &str) -> PathBuf {
     let p = if let Some(rest) = p.strip_prefix("~/") {
         std::env::var_os("HOME").map_or_else(|| PathBuf::from(p), |h| PathBuf::from(h).join(rest))
@@ -756,14 +807,93 @@ impl ClipSpec {
 /// Loads a preset into `params`: a built-in name or a preset file. Returns
 /// the preset's warnings.
 pub fn load_preset(params: &SynthParams, name: &str) -> Result<Vec<String>, String> {
+    load_preset_from(params, name, &presets_dir())
+}
+
+/// Loads a preset by name: a built-in one, one saved in `dir`, or a file.
+pub fn load_preset_from(params: &SynthParams, name: &str, dir: &Path) -> Result<Vec<String>, String> {
+    let name = name.trim();
     let text = match builtin_preset(name) {
         Some(t) => t.to_string(),
-        None => std::fs::read_to_string(name).map_err(|e| {
-            let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|(n, _)| *n).collect();
-            format!("no preset {name:?} ({e}); built in: {}", names.join(", "))
-        })?,
+        None => {
+            let saved = preset_path(dir, name);
+            let file = if saved.exists() { saved } else { expand_home(name) };
+            std::fs::read_to_string(&file).map_err(|e| {
+                let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|(n, _)| *n).collect();
+                format!("no preset {name:?} ({e}); built in: {}", names.join(", "))
+            })?
+        }
     };
     Ok(params.load_preset(&text))
+}
+
+/// Where saved sounds go, so that every project can load them by name:
+/// `~/.config/mini-daw/presets` (or under `$XDG_CONFIG_HOME`).
+pub fn presets_dir() -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    config.join("mini-daw").join("presets")
+}
+
+/// A preset's file: a plain name is `NAME.preset` in `dir`; a name with a
+/// slash (or starting with `~`) is a path of its own.
+pub fn preset_path(dir: &Path, name: &str) -> PathBuf {
+    let name = name.trim();
+    if is_path(name) {
+        return expand_home(name);
+    }
+    if name.ends_with(".preset") { dir.join(name) } else { dir.join(format!("{name}.preset")) }
+}
+
+/// The sounds saved in `dir`, by name, in order.
+pub fn saved_presets(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "preset") && p.is_file())
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// Saves the sound as `name` (see [`preset_path`]) and says where it went.
+/// A built-in preset's name is refused: loading it would give the built-in.
+pub fn save_preset(params: &SynthParams, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("give the sound a name first".into());
+    }
+    let file = preset_path(dir, name);
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if stem.is_empty() || stem.starts_with('.') {
+        return Err(format!("{name:?} is not a name a preset can have"));
+    }
+    if !is_path(name) && builtin_preset(&stem).is_some() {
+        return Err(format!("{stem} is a built-in preset, pick another name"));
+    }
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&file, params.to_preset(&stem)).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+    Ok(file)
+}
+
+fn is_path(name: &str) -> bool {
+    name.contains('/') || name.starts_with('~')
+}
+
+fn expand_home(p: &str) -> PathBuf {
+    match p.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").map_or_else(|| PathBuf::from(p), |h| PathBuf::from(h).join(rest)),
+        None => PathBuf::from(p),
+    }
 }
 
 /// A track as it runs, from the control side.
@@ -896,28 +1026,80 @@ impl Session {
         }
     }
 
-    /// Puts a clip on a track. Returns its index in the track's items.
-    pub fn append_track(
-        &mut self,
-        mut spec: TrackSpec,
-        instrument_name: impl Into<String>,
-        params: Option<Arc<SynthParams>>,
-        clip: Sequence,
-    ) -> usize {
-        if !clip.events().is_empty() || clip.length_beats() > 0.0 {
-            spec.items.push(ItemSpec::at(ClipSpec::None, 0.0, clip.length_beats().max(4.0)));
+    /// Adds an empty track to the running song: its instrument, a strip in
+    /// the mixer and a track in the engine. Clips go on it with `add_item`.
+    pub fn add_track(&mut self, spec: TrackSpec, sample_rate: f64, handle: &mut EngineHandle) -> Result<usize, String> {
+        let mixer = handle.mixer().clone();
+        if mixer.tracks().len() != self.tracks.len() {
+            return Err("the mixer and the song disagree on the tracks; save and open the project again".into());
         }
-        let idx = self.tracks.len();
+        if self.tracks.len() >= MAX_TRACKS {
+            return Err(format!("a song has at most {MAX_TRACKS} tracks"));
+        }
+        if !handle.can_add_track() {
+            return Err("the engine is busy, try again".into());
+        }
+        let max_frames = handle.max_frames();
+        let mut warnings = Vec::new();
+        let inst = instrument(&spec, sample_rate, max_frames, &mut HashMap::new(), &mut warnings)?;
+        let setup = TrackSetup {
+            name: spec.name.clone(),
+            node: inst.node,
+            clip: Sequence::empty(),
+            volume_db: spec.volume_db,
+            pan: spec.pan,
+            mute: spec.mute,
+            solo: spec.solo,
+        };
+        let track = NewTrack::new(setup, max_frames);
+        // the strip first, so the track has its fader from its first block
+        let index = mixer
+            .add_track(spec.volume_db, spec.pan, spec.mute, spec.solo)
+            .ok_or_else(|| format!("a song has at most {MAX_TRACKS} tracks"))?;
+        let strip = mixer.track(index).expect("just added");
+        strip.set_send_db(spec.send_db);
+        apply_fx(&spec.fx, strip.fx()).map_err(|e| format!("track {:?}: {e}", spec.name))?;
+        if handle.add_track(track).is_err() {
+            return Err("the engine is busy, try again".into());
+        }
+        self.warnings.extend(warnings);
         self.tracks.push(SessionTrack {
             spec,
-            instrument_name: instrument_name.into(),
-            params,
-            clap: None,
-            clips: if clip.length_beats() > 0.0 { vec![clip] } else { Vec::new() },
+            instrument_name: inst.name,
+            params: inst.params,
+            clap: inst.clap,
+            clips: Vec::new(),
         });
         self.unsent.push(true);
         self.version += 1;
-        idx
+        Ok(index)
+    }
+
+    /// Writes each clip made in mini-daw that has no file yet (a clip only
+    /// played or drawn here) as a MIDI file in `dir`, and points its item at
+    /// it, so a saved song keeps it. Returns the files written.
+    pub fn keep_clips(&mut self, dir: &Path, tempo: f64) -> Result<Vec<PathBuf>, String> {
+        let mut written = Vec::new();
+        for t in &mut self.tracks {
+            for (item, clip) in t.spec.items.iter_mut().zip(&t.clips) {
+                if item.clip != ClipSpec::None || clip.events().is_empty() {
+                    continue;
+                }
+                let file = crate::control::clip_file(dir, &t.spec.name, "clip");
+                let bytes = crate::midi_out::write_smf(
+                    &[crate::midi_out::MidiPart { name: &t.spec.name, clip }],
+                    tempo,
+                    clip.length_beats(),
+                );
+                std::fs::write(&file, bytes).map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+                item.clip = ClipSpec::Midi { path: file.clone(), part: None };
+                written.push(file);
+            }
+        }
+        if !written.is_empty() {
+            self.version += 1;
+        }
+        Ok(written)
     }
 
     pub fn add_item(&mut self, track: usize, item: ItemSpec, clip: Sequence) -> usize {
@@ -995,6 +1177,18 @@ impl Session {
     /// The project as it is now: the mixer's settings and every synth
     /// parameter that differs from its default.
     pub fn snapshot(&self, mixer: &Mixer, tempo: f64) -> ProjectSpec {
+        let sc = mixer.sidechain();
+        let name = |i: usize| self.tracks.get(i).map(|t| t.spec.name.clone());
+        let sidechain = match (sc.is_enabled() && sc.amount() > 0.0, name(sc.src_track()), name(sc.dst_track())) {
+            (true, Some(from), Some(to)) => Some(SidechainSpec {
+                from,
+                to,
+                amount: sc.amount(),
+                attack_ms: sc.attack_ms(),
+                release_ms: sc.release_ms(),
+            }),
+            _ => None,
+        };
         let tracks = self
             .tracks
             .iter()
@@ -1027,6 +1221,7 @@ impl Session {
             master_fx: read_fx(mixer.master().fx()),
             reverb_return_db: mixer.reverb_return().volume_db(),
             reverb: mixer.reverb().changed(),
+            sidechain,
             tracks,
         }
     }
@@ -1073,41 +1268,8 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
     for (t, clips) in spec.tracks.iter().zip(loaded) {
         let clip = lay_out(&t.items, &clips, song);
 
-        let mut params = None;
-        let mut clap = None;
-        let (node, instrument_name): (Box<dyn Node>, String) = match &t.instrument {
-            InstrumentSpec::Plugin { path, id } => {
-                let lib = match libs.get(path) {
-                    Some(l) => l.clone(),
-                    None => {
-                        let l = ClapLibrary::load(path).map_err(|e| format!("track {:?}: {e}", t.name))?;
-                        libs.insert(path.clone(), l.clone());
-                        l
-                    }
-                };
-                let mut inst =
-                    ClapInstance::new(&lib, id.as_deref()).map_err(|e| format!("track {:?}: {e}", t.name))?;
-                let name = format!("{} {}", inst.descriptor().name, inst.descriptor().version);
-                let proc = inst
-                    .activate(sample_rate, max_frames as u32)
-                    .map_err(|e| format!("track {:?}: {e}", t.name))?;
-                clap = Some(inst);
-                (Box::new(proc), name)
-            }
-            InstrumentSpec::TestTone => (Box::new(TestTone::new(sample_rate)), "test tone".into()),
-            InstrumentSpec::RuneDsp => {
-                let p = Arc::new(SynthParams::new());
-                if let Some(preset) = &t.preset {
-                    let w = load_preset(&p, preset).map_err(|e| format!("track {:?}: {e}", t.name))?;
-                    warnings.extend(w.into_iter().map(|w| format!("track {:?}, preset {preset}: {w}", t.name)));
-                }
-                for (id, value) in &t.synth {
-                    p.set_text(id, value)
-                        .map_err(|e| format!("track {:?}: {e}", t.name))?;
-                }
-                builtin_node(sample_rate, p.clone(), &t.name, &mut warnings, &mut params)?
-            }
-        };
+        let Instrument { node, name: instrument_name, params, clap } =
+            instrument(t, sample_rate, max_frames, &mut libs, &mut warnings)?;
         let index = graph.add_track(TrackSetup {
             name: t.name.clone(),
             node,
@@ -1129,6 +1291,16 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
         });
     }
 
+    if let Some(sc) = &spec.sidechain {
+        let find = |name: &str| spec.tracks.iter().position(|t| t.name == name);
+        match (find(&sc.from), find(&sc.to)) {
+            (Some(from), Some(to)) => graph.set_sidechain(Some(
+                Sidechain::new(from, vec![to]).with_params(sc.amount, sc.attack_ms, sc.release_ms),
+            )),
+            _ => warnings.push(format!("sidechain: no track {:?} or {:?}, left off", sc.from, sc.to)),
+        }
+    }
+
     let tempo = spec.tempo.or(file_tempo).unwrap_or(120.0);
     Ok((
         graph,
@@ -1141,6 +1313,62 @@ pub fn build(spec: &ProjectSpec, sample_rate: f64, max_frames: usize) -> Result<
             sent_beats: song,
         },
     ))
+}
+
+/// What plays a track, built from its spec.
+struct Instrument {
+    node: Box<dyn Node>,
+    /// For display ("RuneDSP", the plugin's name, ...).
+    name: String,
+    params: Option<Arc<SynthParams>>,
+    clap: Option<ClapInstance>,
+}
+
+/// Builds a track's instrument: the built-in synth with its preset and
+/// settings, a plugin (from `libs`, or loaded into it), or a test tone.
+fn instrument(
+    t: &TrackSpec,
+    sample_rate: f64,
+    max_frames: usize,
+    libs: &mut HashMap<PathBuf, Arc<ClapLibrary>>,
+    warnings: &mut Vec<String>,
+) -> Result<Instrument, String> {
+    let mut params = None;
+    let mut clap = None;
+    let (node, name): (Box<dyn Node>, String) = match &t.instrument {
+        InstrumentSpec::Plugin { path, id } => {
+            let lib = match libs.get(path) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = ClapLibrary::load(path).map_err(|e| format!("track {:?}: {e}", t.name))?;
+                    libs.insert(path.clone(), l.clone());
+                    l
+                }
+            };
+            let mut inst =
+                ClapInstance::new(&lib, id.as_deref()).map_err(|e| format!("track {:?}: {e}", t.name))?;
+            let name = format!("{} {}", inst.descriptor().name, inst.descriptor().version);
+            let proc = inst
+                .activate(sample_rate, max_frames as u32)
+                .map_err(|e| format!("track {:?}: {e}", t.name))?;
+            clap = Some(inst);
+            (Box::new(proc), name)
+        }
+        InstrumentSpec::TestTone => (Box::new(TestTone::new(sample_rate)), "test tone".into()),
+        InstrumentSpec::RuneDsp => {
+            let p = Arc::new(SynthParams::new());
+            if let Some(preset) = &t.preset {
+                let w = load_preset(&p, preset).map_err(|e| format!("track {:?}: {e}", t.name))?;
+                warnings.extend(w.into_iter().map(|w| format!("track {:?}, preset {preset}: {w}", t.name)));
+            }
+            for (id, value) in &t.synth {
+                p.set_text(id, value)
+                    .map_err(|e| format!("track {:?}: {e}", t.name))?;
+            }
+            builtin_node(sample_rate, p.clone(), &t.name, warnings, &mut params)?
+        }
+    };
+    Ok(Instrument { node, name, params, clap })
 }
 
 #[cfg(feature = "builtin-synth")]
@@ -1519,5 +1747,128 @@ send.reverb = off
     fn comments_keep_midi_parts() {
         assert_eq!(strip_comment("clip = a.mid#2 # note"), "clip = a.mid#2 ");
         assert_eq!(strip_comment("# all"), "");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mini-daw-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_track_added_while_playing_is_heard_and_mixed() {
+        let mut spec = ProjectSpec::demo();
+        for t in &mut spec.tracks {
+            t.instrument = InstrumentSpec::TestTone;
+        }
+        let (graph, mut session) = build(&spec, 48_000.0, 256).unwrap();
+        let (mut engine, mut handle) =
+            crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 120.0));
+        handle.send(crate::engine::Command::Play).unwrap();
+        let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+        engine.process(&[], &mut l, &mut r);
+
+        let new = TrackSpec::new("kick", InstrumentSpec::TestTone, ClipSpec::None);
+        let index = session.add_track(new, 48_000.0, &mut handle).unwrap();
+        assert_eq!(index, 3);
+        assert_eq!(handle.mixer().tracks().len(), 4);
+        let kick = Sequence::demo_clip("kick").unwrap();
+        session.add_item(index, ItemSpec::at(ClipSpec::Demo("kick".into()), 0.0, 4.0), kick);
+        assert!(crate::control::send_song(&mut session, &mut handle));
+        // only the new track: if it never reached the engine, this is silence
+        handle.mixer().track(index).unwrap().set_solo(true);
+        handle.send(crate::engine::Command::Locate(0.0)).unwrap();
+        let mut heard = 0.0f32;
+        for _ in 0..40 {
+            engine.process(&[], &mut l, &mut r);
+            heard = heard.max(l.iter().fold(0.0, |m, x| m.max(x.abs())));
+        }
+        assert!(heard > 0.01, "the new track stayed silent");
+        let snap = session.snapshot(handle.mixer(), 120.0);
+        assert_eq!(snap.tracks.len(), 4);
+        assert!(snap.tracks[3].solo);
+    }
+
+    #[test]
+    fn clips_made_here_are_written_when_the_project_is_saved() {
+        let dir = scratch("keep");
+        let mut spec = ProjectSpec::demo();
+        for t in &mut spec.tracks {
+            t.instrument = InstrumentSpec::TestTone;
+        }
+        let (_graph, mut session) = build(&spec, 48_000.0, 256).unwrap();
+        let drawn = Sequence::demo_clip("kick").unwrap();
+        session.add_item(0, ItemSpec::at(ClipSpec::None, 8.0, 4.0), drawn.clone());
+        let written = session.keep_clips(&dir, 124.0).unwrap();
+        assert_eq!(written.len(), 1);
+        let item = session.tracks[0].spec.items.last().unwrap();
+        let ClipSpec::Midi { path, .. } = &item.clip else { panic!("still {:?}", item.clip) };
+        assert!(path.exists());
+        let tracks = session.tracks.iter().map(|t| t.spec.clone()).collect();
+        let text = ProjectSpec { tracks, ..ProjectSpec::demo() }.to_text(&dir);
+        assert!(!text.contains("item = 8 4 none"), "{text}");
+        // the clip read back has the same notes
+        let back = ProjectSpec::parse(&text, &dir).unwrap();
+        let (_g, again) = build(&back.0, 48_000.0, 256).unwrap();
+        let notes = |s: &Sequence| s.events().iter().filter(|e| e.data[0] & 0xf0 == 0x90 && e.data[2] > 0).count();
+        assert_eq!(notes(again.tracks[0].clips.last().unwrap()), notes(&drawn));
+        // nothing new to write the second time
+        assert!(session.keep_clips(&dir, 124.0).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presets_are_saved_by_name_and_load_back() {
+        let dir = scratch("presets");
+        let p = SynthParams::new();
+        p.set_text("cutoff", "777").unwrap();
+        let file = save_preset(&p, &dir, "dark kick").unwrap();
+        assert_eq!(file, dir.join("dark kick.preset"));
+        assert_eq!(saved_presets(&dir), vec!["dark kick".to_string()]);
+        assert!(save_preset(&p, &dir, "  ").is_err());
+        assert!(save_preset(&p, &dir, "Pad").is_err(), "a built-in name would never load");
+
+        let q = SynthParams::new();
+        assert!(load_preset_from(&q, "dark kick", &dir).unwrap().is_empty());
+        assert_eq!(q.get(crate::synth_params::index_of("cutoff").unwrap()), 777.0);
+        assert!(load_preset_from(&q, "dark kick.preset", &dir).is_ok());
+        assert!(load_preset_from(&q, "pad", &dir).is_ok());
+        assert!(load_preset_from(&q, "nothing-here", &dir).is_err());
+        // a name with a slash is a file of its own
+        let elsewhere = dir.join("sub").join("x.preset");
+        assert_eq!(save_preset(&p, &dir, elsewhere.to_str().unwrap()).unwrap(), elsewhere);
+        assert!(load_preset_from(&q, elsewhere.to_str().unwrap(), Path::new("/nonexistent")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sidechain_is_saved_and_comes_back() {
+        let text = "[track kick]\ninstrument = test-tone\nclip = demo:kick\n\n\
+                    [track bass]\ninstrument = test-tone\nclip = demo:bass\n";
+        let (mut spec, _) = ProjectSpec::parse(text, Path::new(".")).unwrap();
+        assert_eq!(spec.sidechain, None);
+        let (graph, session) = build(&spec, 48_000.0, 256).unwrap();
+        let (_engine, handle) = crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 124.0));
+        assert_eq!(session.snapshot(handle.mixer(), 124.0).sidechain, None);
+        handle.mixer().sidechain().set_route(0, 1, 0.8, 3.0, 120.0);
+        spec = session.snapshot(handle.mixer(), 124.0);
+        let saved = spec.to_text(Path::new("."));
+        assert!(saved.contains("sidechain.from = kick\nsidechain.to = bass\n"), "{saved}");
+
+        let (back, warnings) = ProjectSpec::parse(&saved, Path::new(".")).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let sc = back.sidechain.clone().unwrap();
+        assert_eq!((sc.from.as_str(), sc.to.as_str()), ("kick", "bass"));
+        assert_eq!((sc.amount, sc.attack_ms, sc.release_ms), (0.8, 3.0, 120.0));
+        // and it is on again once the song is opened
+        let (graph, session) = build(&back, 48_000.0, 256).unwrap();
+        let (_engine, handle) = crate::engine::Engine::new(graph, crate::transport::Transport::new(48_000.0, 124.0));
+        let ctl = handle.mixer().sidechain();
+        assert!(ctl.is_enabled());
+        assert_eq!((ctl.src_track(), ctl.dst_track(), ctl.amount()), (0, 1, 0.8));
+        assert_eq!(session.snapshot(handle.mixer(), 124.0).sidechain, back.sidechain);
+
+        assert!(ProjectSpec::parse("sidechain.from = kick\n[track kick]\nclip = none\n", Path::new(".")).is_err());
     }
 }

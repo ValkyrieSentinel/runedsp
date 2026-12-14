@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::event::{EventBuffer, MidiEvent};
-use crate::graph::{BlockInfo, Graph};
+use crate::graph::{BlockInfo, Graph, NewTrack};
 use crate::mixer::Mixer;
 use crate::sequence::{SeqEvent, Sequence};
 use crate::transport::Transport;
@@ -27,6 +27,8 @@ const COMMAND_CAPACITY: usize = 256;
 /// Recorded events the control side has not collected yet.
 const RECORD_CAPACITY: usize = 8192;
 const CLIP_CAPACITY: usize = 16;
+/// Tracks waiting to be added at once.
+const NEW_TRACK_CAPACITY: usize = 4;
 /// Notes from the window's keyboard waiting for the next block.
 const NOTE_CAPACITY: usize = 256;
 
@@ -95,6 +97,8 @@ pub struct EngineHandle {
     clips: rtrb::Producer<ClipSwap>,
     old_clips: rtrb::Consumer<ClipSwap>,
     notes: rtrb::Producer<[u8; 3]>,
+    new_tracks: rtrb::Producer<NewTrack>,
+    max_frames: usize,
     status: Arc<EngineStatus>,
     mixer: Arc<Mixer>,
 }
@@ -135,6 +139,26 @@ impl EngineHandle {
             .map_err(|rtrb::PushError::Full(c)| *c.clip)
     }
 
+    /// The engine's largest block, for building a `NewTrack`.
+    pub fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
+    /// True if `add_track` has room right now.
+    pub fn can_add_track(&self) -> bool {
+        self.new_tracks.slots() > 0
+    }
+
+    /// Adds a track to the running engine from the next block on. Its strip
+    /// must already be in the mixer (`Mixer::add_track`), at the index the
+    /// track will get. Fails only if the queue is full.
+    // handed back whole on purpose: boxing it would free the box on the
+    // audio thread, which must not free memory
+    #[allow(clippy::result_large_err)]
+    pub fn add_track(&mut self, t: NewTrack) -> Result<(), NewTrack> {
+        self.new_tracks.push(t).map_err(|rtrb::PushError::Full(t)| t)
+    }
+
     /// Drops the clips the audio thread has finished with.
     pub fn free_old_clips(&mut self) {
         while self.old_clips.pop().is_ok() {}
@@ -169,7 +193,6 @@ impl EngineHandle {
 pub struct Engine {
     graph: Graph,
     transport: Transport,
-    mixer: Arc<Mixer>,
 
     commands: rtrb::Consumer<Command>,
     recorded: rtrb::Producer<SeqEvent>,
@@ -177,6 +200,7 @@ pub struct Engine {
     clips: rtrb::Consumer<ClipSwap>,
     old_clips: rtrb::Producer<ClipSwap>,
     notes: rtrb::Consumer<[u8; 3]>,
+    new_tracks: rtrb::Consumer<NewTrack>,
     /// Live MIDI with the window's notes merged in; reserved up front.
     merged: EventBuffer,
     status: Arc<EngineStatus>,
@@ -192,18 +216,20 @@ impl Engine {
         let (clip_tx, clip_rx) = rtrb::RingBuffer::new(CLIP_CAPACITY);
         let (old_tx, old_rx) = rtrb::RingBuffer::new(CLIP_CAPACITY);
         let (note_tx, note_rx) = rtrb::RingBuffer::new(NOTE_CAPACITY);
+        let (track_tx, track_rx) = rtrb::RingBuffer::new(NEW_TRACK_CAPACITY);
+        let max_frames = graph.max_frames();
         let status = Arc::new(EngineStatus::default());
         let mixer = graph.freeze();
         let engine = Engine {
             graph,
             transport,
-            mixer: mixer.clone(),
             commands: consumer,
             recorded: rec_tx,
             recording: false,
             clips: clip_rx,
             old_clips: old_tx,
             notes: note_rx,
+            new_tracks: track_rx,
             merged: EventBuffer::with_capacity(EVENT_CAPACITY + NOTE_CAPACITY),
             status: status.clone(),
             steady_time: 0,
@@ -218,6 +244,8 @@ impl Engine {
                 clips: clip_tx,
                 old_clips: old_rx,
                 notes: note_tx,
+                new_tracks: track_tx,
+                max_frames,
                 status,
                 mixer,
             },
@@ -276,6 +304,17 @@ impl Engine {
         }
     }
 
+    /// Puts the tracks the control side added in place.
+    fn take_new_tracks(&mut self) {
+        while let Ok(t) = self.new_tracks.pop() {
+            if let Err(t) = self.graph.push_track(t) {
+                // no room: the control side checks first, so this does not
+                // happen; leak it rather than free it on the audio thread
+                std::mem::forget(t);
+            }
+        }
+    }
+
     fn process_chunk(
         &mut self,
         live: &[MidiEvent],
@@ -295,7 +334,13 @@ impl Engine {
             return;
         }
 
+        self.take_new_tracks();
         while let Ok(mut swap) = self.clips.pop() {
+            if swap.track >= self.graph.len() {
+                // the clip for a track added just now can be seen before the
+                // track itself: the track is in its queue by now
+                self.take_new_tracks();
+            }
             self.graph.swap_clip(swap.track, &mut swap.clip);
             if let Err(rtrb::PushError::Full(old)) = self.old_clips.push(swap) {
                 // nobody is collecting: leak it rather than free it here

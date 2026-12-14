@@ -101,9 +101,10 @@ KEYS (JACK mode, type and press Enter):
   built-in synth on the selected track:
     set cutoff 800     change a parameter (`params` lists them all)
     params             show every parameter and its value
-    preset pad         load a built-in preset or a preset file
-    presets            list the built-in presets
-    save my.preset     save the current sound to a file
+    preset pad         load a built-in preset, a saved one or a preset file
+    presets            list the built-in and saved presets
+    save my-bass       save the current sound as a preset (in
+                       ~/.config/mini-daw/presets, so every project has it)
 
 MIDI CC (built-in synth): 1 morph, 7 gain, 71 resonance, 72 release,
     73 attack, 74 cutoff, 91 reverb, 93 chorus
@@ -181,7 +182,9 @@ fn parse_args() -> Result<Options, String> {
             "--plugin" => o.plugin = Some(absolute(value("--plugin")?)),
             "--preset" => {
                 let p = value("--preset")?;
-                o.preset = Some(if mini_daw::synth_params::builtin_preset(&p).is_some() {
+                use mini_daw::project::{preset_path, presets_dir};
+                let saved = !p.contains('/') && !Path::new(&p).exists() && preset_path(&presets_dir(), &p).exists();
+                o.preset = Some(if mini_daw::synth_params::builtin_preset(&p).is_some() || saved {
                     p
                 } else {
                     absolute(p).to_string_lossy().into_owned()

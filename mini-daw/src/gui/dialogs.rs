@@ -287,7 +287,7 @@ impl App {
     /// that failed (the log says why).
     pub(super) fn save_to(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let tempo = self.handle.status().tempo();
-        match save_project(&self.session, self.handle.mixer(), tempo, path) {
+        match save_project(&mut self.session, self.handle.mixer(), tempo, path) {
             Ok(()) => {
                 self.say(format!("saved {}", path.display()));
                 if self.project.as_deref() != Some(path) {

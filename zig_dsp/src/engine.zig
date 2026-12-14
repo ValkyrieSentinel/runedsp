@@ -66,18 +66,21 @@ pub const KickEnv = struct {
         return self.punch_hz > 0.0 or self.body_hz > 0.0 or self.click_amount > 0.0;
     }
 
-    pub fn stepVector(self: *KickEnv, base_freq: f32) struct { freq: f32, click_sample: f32 } {
+    /// Advances one vector: the pitch for it, and the click's noise for each
+    /// of its samples (kept per sample, so the burst stays bright and as loud
+    /// as `click_amount` says, instead of averaged into one dull value).
+    pub fn stepVector(self: *KickEnv, base_freq: f32) struct { freq: f32, clicks: [VECTOR_SIZE]f32 } {
         const freq = base_freq +
             self.punch_hz * self.punch_level +
             self.body_hz * self.body_level;
 
-        var click_acc: f32 = 0.0;
-        inline for (0..VECTOR_SIZE) |_| {
+        var clicks: [VECTOR_SIZE]f32 = undefined;
+        inline for (0..VECTOR_SIZE) |i| {
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 17;
             self.rng ^= self.rng << 5;
             const noise = (@as(f32, @floatFromInt(self.rng >> 8)) / 8388608.0) - 1.0;
-            click_acc += noise * self.click_level * self.click_amount;
+            clicks[i] = noise * self.click_level * self.click_amount;
 
             self.punch_level *= self.punch_decay;
             self.body_level *= self.body_decay;
@@ -86,7 +89,7 @@ pub const KickEnv = struct {
 
         return .{
             .freq = std.math.clamp(freq, 20.0, 18_000.0),
-            .click_sample = click_acc / @as(f32, VECTOR_SIZE),
+            .clicks = clicks,
         };
     }
 };
@@ -336,11 +339,11 @@ pub const Voice = struct {
         self.drive_now += (self.drive_target - self.drive_now) * self.smooth_vector;
         self.dst.setDrive(self.drive_now);
 
-        var click_val: f32 = 0.0;
+        var clicks: [VECTOR_SIZE]f32 = @splat(0.0);
         if (self.kick_env.isEnabled()) {
             const k = self.kick_env.stepVector(self.base_freq);
             self.osc.setFrequency(k.freq);
-            click_val = k.click_sample;
+            clicks = k.clicks;
         } else {
             self.osc.setFrequency(self.base_freq);
         }
@@ -363,7 +366,7 @@ pub const Voice = struct {
             const modulated_cutoff = std.math.clamp(self.cutoff_now + (env_vec[i] * self.env_amount), 20.0, 20000.0);
 
             const sub_sample = self.sub_osc.process(self.osc.phase_step[i]);
-            const mixed_sample = raw_vector[i] + sub_sample + click_val;
+            const mixed_sample = raw_vector[i] + sub_sample + clicks[i];
 
             switch (self.filter_type) {
                 .svf => {
