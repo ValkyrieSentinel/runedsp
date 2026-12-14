@@ -3,7 +3,7 @@
 //! a meter. A click on an effect opens its settings beside the strips.
 
 use super::*;
-use crate::fx::{FX_SLOTS, FxKind, REVERB_PARAMS, SlotControls};
+use crate::fx::{FX_SLOTS, FxKind, REVERB_PARAMS, SlotControls, presets};
 use crate::synth_params::{ParamKind, ParamSpec};
 
 /// Whose settings the editor beside the strips shows.
@@ -248,6 +248,8 @@ impl App {
                     self.fx_open = None;
                     return;
                 };
+                self.fx_presets_row(ui, s, kind);
+                ui.add_space(6.0);
                 for (i, spec) in kind.params().iter().enumerate() {
                     if let Some(v) = param_row(ui, spec, s.get(i)) {
                         s.set(i, v);
@@ -268,6 +270,62 @@ impl App {
         }
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Double-click a value for its default.").small().color(theme::DIM));
+    }
+}
+
+impl App {
+    /// Loading an effect preset (built-in or saved) into the open slot, and
+    /// saving the slot's effect under a name.
+    fn fx_presets_row(&mut self, ui: &mut egui::Ui, slot: &SlotControls, kind: FxKind) {
+        let dir = presets::fx_presets_dir();
+        let mut load = None;
+        let mut save = None;
+        ui.horizontal(|ui| {
+            // fit the panel: the menu, the name box and the button share its width
+            let gap = ui.spacing().item_spacing.x;
+            let room = ui.available_width() - 44.0 - 2.0 * gap;
+            egui::ComboBox::from_id_salt("fx preset")
+                .width(room * 0.5 - 24.0)
+                .selected_text("preset…")
+                .show_ui(ui, |ui| {
+                    let mut builtin = true;
+                    for (name, _, is_builtin) in presets::list(Some(kind), &dir) {
+                        if builtin && !is_builtin {
+                            ui.separator();
+                            builtin = false;
+                        }
+                        if ui.selectable_label(false, &name).clicked() {
+                            load = Some(name);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Built-in starting points for this effect, then the ones you saved");
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.fx_preset_name).desired_width(room * 0.5).hint_text("save as…"));
+            let name = self.fx_preset_name.trim().to_string();
+            let ok = !name.is_empty();
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let hint = if ok { "Save this effect and its settings under that name" } else { "Type a name first" };
+            if ui.add_enabled(ok, egui::Button::new("save")).on_hover_text(hint).on_disabled_hover_text(hint).clicked() || (ok && enter) {
+                save = Some(name);
+            }
+        });
+        if let Some(name) = load {
+            match presets::load(slot, &name, &dir) {
+                Ok(w) if w.is_empty() => self.say(format!("effect preset {name}")),
+                Ok(w) => self.say(format!("effect preset {name}: {}", w.join("; "))),
+                Err(e) => self.say(e),
+            }
+        }
+        if let Some(name) = save {
+            match presets::save(slot, &dir, &name) {
+                Ok(file) => {
+                    self.say(format!("saved the {} as {name} ({})", kind.name(), file.display()));
+                    self.fx_preset_name.clear();
+                }
+                Err(e) => self.say(e),
+            }
+        }
     }
 }
 

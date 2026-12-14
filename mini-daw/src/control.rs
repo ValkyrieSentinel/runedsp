@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::engine::{Command, EngineHandle};
 use crate::export::{self, Length, Settings};
-use crate::fx::{FxChainControls, FxKind, REVERB_PARAMS};
+use crate::fx::{self, FxChainControls, FxKind, REVERB_PARAMS};
 use crate::midi_out::{self, MidiPart};
 use crate::mixer::{MIN_VOLUME_DB, Mixer, gain_to_db};
 use crate::project::{self, ClipSpec, InstrumentSpec, ItemSpec, Session, TrackSpec};
@@ -791,11 +791,25 @@ pub fn fx_summary(chain: &FxChainControls) -> String {
 
 /// `fx TRACK [SLOT [PARAM VALUE | bypass | remove] | add KIND]`.
 pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]) {
-    const USAGE: &str = "usage: fx 2 | fx 2 add eq | fx 2 1 low_gain 3 | fx 2 1 bypass | fx 2 1 remove";
+    const USAGE: &str = "usage: fx 2 | fx 2 add eq | fx 2 1 low_gain 3 | fx 2 1 bypass | fx 2 1 remove \
+                         | fx 2 1 preset warm tape | fx 2 1 save my tape | fx presets";
     let Some((&which, rest)) = args.split_first() else {
         say!(con, "{USAGE}");
         return;
     };
+    let fx_dir = fx::presets::fx_presets_dir();
+    if which == "presets" {
+        let kind = match rest.first().map(|k| FxKind::from_id(k)) {
+            Some(Err(e)) => return say!(con, "{e}"),
+            Some(Ok(k)) => Some(k),
+            None => None,
+        };
+        for (name, k, builtin) in fx::presets::list(kind, &fx_dir) {
+            say!(con, "  {name:20} {}{}", k.name(), if builtin { "" } else { "  (yours)" });
+        }
+        say!(con, "yours are saved in {}", fx_dir.display());
+        return;
+    }
     let (name, chain) = if which == "master" {
         ("master".to_string(), mixer.master().fx())
     } else {
@@ -828,16 +842,29 @@ pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]
                 show_slot(n);
             }
         }
-        ["add", kind] => match FxKind::from_id(kind) {
-            Ok(k) => match chain.first_free() {
-                Some(n) => {
-                    chain.slots()[n].set_kind(Some(k));
+        ["add", what @ ..] if !what.is_empty() => {
+            let Some(n) = chain.first_free() else {
+                return say!(con, "{name}: all {} slots are taken, remove one first", chain.slots().len());
+            };
+            let slot = &chain.slots()[n];
+            // an effect by id, or else a preset by name
+            let what = what.join(" ");
+            match FxKind::from_id(&what) {
+                Ok(k) => {
+                    slot.set_kind(Some(k));
                     say!(con, "{name} fx{}: {}", n + 1, k.name());
                 }
-                None => say!(con, "{name}: all {} slots are taken, remove one first", chain.slots().len()),
-            },
-            Err(e) => say!(con, "{e}"),
-        },
+                Err(e) => match fx::presets::load(slot, &what, &fx_dir) {
+                    Ok(warnings) => {
+                        for w in warnings {
+                            say!(con, "preset {what}: {w}");
+                        }
+                        say!(con, "{name} fx{}: {} ({what})", n + 1, slot.kind().map_or("", FxKind::name));
+                    }
+                    Err(_) => say!(con, "{e}, and no effect preset by that name either"),
+                },
+            }
+        }
         [slot, more @ ..] => {
             let Some(n) = slot.parse::<usize>().ok().filter(|n| (1..=chain.slots().len()).contains(n)).map(|n| n - 1) else {
                 say!(con, "{USAGE}");
@@ -854,6 +881,22 @@ pub fn fx_command(con: &Console, session: &Session, mixer: &Mixer, args: &[&str]
                     s.set_bypass(!s.is_bypassed());
                     say!(con, "{name} fx{}: {}", n + 1, if s.is_bypassed() { "bypassed" } else { "on" });
                 }
+                ["preset", preset @ ..] if !preset.is_empty() => {
+                    let preset = preset.join(" ");
+                    match fx::presets::load(s, &preset, &fx_dir) {
+                        Ok(warnings) => {
+                            for w in warnings {
+                                say!(con, "preset {preset}: {w}");
+                            }
+                            say!(con, "{name} fx{}: {} ({preset})", n + 1, s.kind().map_or("", FxKind::name));
+                        }
+                        Err(e) => say!(con, "{e}"),
+                    }
+                }
+                ["save", preset @ ..] if !preset.is_empty() => match fx::presets::save(s, &fx_dir, &preset.join(" ")) {
+                    Ok(file) => say!(con, "{name} fx{}: saved as {}", n + 1, file.display()),
+                    Err(e) => say!(con, "{e}"),
+                },
                 [id, value] => match s.set_text(id, value) {
                     Ok(v) => {
                         let p = s.kind().unwrap().params().iter().find(|p| p.id == *id).unwrap();

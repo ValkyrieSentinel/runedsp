@@ -18,6 +18,7 @@
 //! - `gui` (feature `gui`): the window
 //! - `export`: the song (or one track) to WAV, FLAC, MP3 or MIDI
 //! - `midi_out`: clips to a MIDI file
+//! - `notation`: notes and a synth sound written as text (the code page)
 //!
 //! Real-time rule for everything called from `Engine::process`: no
 //! allocation, no locks, no I/O. Buffers are sized up front.
@@ -37,6 +38,7 @@ pub mod gui;
 pub mod jack_backend;
 pub mod midi_out;
 pub mod mixer;
+pub mod notation;
 pub mod offline;
 pub mod project;
 pub mod sequence;
