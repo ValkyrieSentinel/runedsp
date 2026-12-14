@@ -33,6 +33,10 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=zig_dsp");
+    // with MSVC, fprintf (the engine's debug log) lives in this library
+    if env::var("TARGET").unwrap_or_default().contains("msvc") {
+        println!("cargo:rustc-link-lib=legacy_stdio_definitions");
+    }
     
    
     println!("cargo:rerun-if-changed=zig_dsp/src/lib.zig");
