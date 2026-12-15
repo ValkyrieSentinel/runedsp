@@ -1,5 +1,8 @@
 const std = @import("std");
 
+/// The shortest attack, decay or release, in seconds, after velocity.
+const MIN_STAGE: f32 = 0.001;
+
 pub const EnvelopeState = enum {
     idle,
     attack,
@@ -220,10 +223,13 @@ pub const AdsrEnvelope = struct {
         const vel_to_sustain_mod = 1.0 + (self.velocity_to_sustain * (1.0 - self.velocity));
         const vel_to_release_mod = 1.0 + (self.velocity_to_release * (1.0 - self.velocity));
 
-        const attack_time_mod = self.attack_time * vel_to_attack_mod;
-        const decay_time_mod = self.decay_time * vel_to_decay_mod;
+        // Velocity can shorten a stage to nothing (velocity-to-release at -1
+        // on the softest note): keep every stage at least MIN_STAGE long, so
+        // a soft note never stops dead.
+        const attack_time_mod = @max(self.attack_time * vel_to_attack_mod, MIN_STAGE);
+        const decay_time_mod = @max(self.decay_time * vel_to_decay_mod, MIN_STAGE);
         const sustain_level_mod = self.sustain_level * vel_to_sustain_mod;
-        const release_time_mod = self.release_time * vel_to_release_mod;
+        const release_time_mod = @max(self.release_time * vel_to_release_mod, MIN_STAGE);
 
         switch (self.state) {
             .idle => {
